@@ -924,9 +924,12 @@ def resolve_transport(requested: str = "", cfg: dict[str, Any] | None = None) ->
         or os.path.isfile(herdr_app_bin())
     )
     if tui:
-        proc = subprocess.run([tui, "status", "server"], capture_output=True, text=True)
-        if proc.returncode == 0 and "status: running" in (proc.stdout + proc.stderr):
-            return "tui"
+        try:
+            proc = subprocess.run([tui, "status", "server"], capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0 and "status: running" in (proc.stdout + proc.stderr):
+                return "tui"
+        except (subprocess.TimeoutExpired, OSError):
+            pass
     if has_app:
         return "app"
     if tui:
@@ -934,9 +937,12 @@ def resolve_transport(requested: str = "", cfg: dict[str, Any] | None = None) ->
     return "app"
 
 
-def run_json_cmd(cmd: list[str]) -> dict[str, Any]:
+def run_json_cmd(cmd: list[str], timeout: float = 15.0) -> dict[str, Any]:
     """Run a Herdr App/Core/TUI command and return parsed JSON."""
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Command failed: {' '.join(cmd)}")
     text = proc.stdout.strip()
@@ -1328,6 +1334,8 @@ def wrap_guarded_env(
         "HC_BIN": hc_bin(),
         "HERDR_BIN_PATH": herdr_tui_bin(),
         "HERDR_TEAM_TRANSPORT": str(extra_env.get("HERDR_TEAM_TRANSPORT") or transport),
+        "HERDR_GUARD_TIMEOUT": str(os.environ.get("HERDR_GUARD_TIMEOUT") or "60"),
+        "HERDR_GUARD_DEPTH": "0",
         "PATH": new_path,
     }
     env_pairs.update(extra_env)

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Portable command timeout wrapper (macOS/Linux) using exit code 124 on timeout."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes], new_session: bool, kill_after: float) -> None:
+    if new_session:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=kill_after)
+    except subprocess.TimeoutExpired:
+        if new_session:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def main(argv: list[str]) -> int:
+    kill_after = 2.0
+    idx = 0
+    while idx < len(argv) and argv[idx].startswith("-"):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            sys.stderr.write("Usage: ht-timeout [-k SECS] SECONDS COMMAND [ARG...]\n")
+            return 0
+        if arg in ("-k", "--kill-after") and idx + 1 < len(argv):
+            try:
+                kill_after = max(0.1, float(argv[idx + 1]))
+            except ValueError:
+                sys.stderr.write(f"ht-timeout: invalid --kill-after value: {argv[idx + 1]}\n")
+                return 125
+            idx += 2
+            continue
+        if arg == "--":
+            idx += 1
+            break
+        sys.stderr.write(f"ht-timeout: unknown option: {arg}\n")
+        return 125
+
+    if len(argv) - idx < 2:
+        sys.stderr.write("Usage: ht-timeout [-k SECS] SECONDS COMMAND [ARG...]\n")
+        return 125
+
+    try:
+        secs = float(argv[idx])
+    except ValueError:
+        sys.stderr.write(f"ht-timeout: invalid duration: {argv[idx]}\n")
+        return 125
+
+    cmd = argv[idx + 1 :]
+    if secs <= 0:
+        try:
+            os.execvp(cmd[0], cmd)
+        except FileNotFoundError:
+            sys.stderr.write(f"ht-timeout: command not found: {cmd[0]}\n")
+            return 127
+        except PermissionError:
+            sys.stderr.write(f"ht-timeout: permission denied: {cmd[0]}\n")
+            return 126
+
+    new_session = not sys.stdin.isatty()
+    try:
+        proc = subprocess.Popen(cmd, start_new_session=new_session)
+    except FileNotFoundError:
+        sys.stderr.write(f"ht-timeout: command not found: {cmd[0]}\n")
+        return 127
+    except PermissionError:
+        sys.stderr.write(f"ht-timeout: permission denied: {cmd[0]}\n")
+        return 126
+
+    try:
+        return proc.wait(timeout=secs)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"[ht-timeout] timed out after {secs:g}s: {cmd[0]}\n")
+        _terminate_proc(proc, new_session, kill_after)
+        return 124
+    except KeyboardInterrupt:
+        _terminate_proc(proc, new_session, kill_after)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

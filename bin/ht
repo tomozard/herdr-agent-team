@@ -18,11 +18,16 @@ def cmd_check(cfg: dict, requested_transport: str = "") -> int:
     app = core.herdr_app_bin()
     hc = core.hc_bin()
     tui = core.herdr_tui_bin()
-    tui_srv = subprocess.run([tui, "status", "server"], capture_output=True, text=True) if os.path.exists(tui) else None
+    tui_srv = None
+    if os.path.exists(tui):
+        try:
+            tui_srv = subprocess.run([tui, "status", "server"], capture_output=True, text=True, timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            tui_srv = None
     tui_state = "not found"
     if os.path.exists(tui):
         out = (tui_srv.stdout + tui_srv.stderr).strip() if tui_srv else ""
-        tui_state = "running" if "status: running" in out else "installed (server not running)"
+        tui_state = "running" if "status: running" in out else ("timed out" if tui_srv is None else "installed (server not running)")
     active_transport = core.resolve_transport(requested_transport, cfg)
 
     ws_root = core.resolve_workspace_root(cfg)
@@ -728,8 +733,12 @@ def cmd_stop(args: argparse.Namespace) -> int:
         cmd.append("--keep-orchestrator")
     if args.dry_run:
         cmd.append("--dry-run")
-    proc = subprocess.run(cmd)
-    return proc.returncode
+    try:
+        proc = subprocess.run(cmd, timeout=20)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        print("ht: hteam-shutdown timed out after 20s", file=sys.stderr)
+        return 124
 
 
 def cmd_install(args: argparse.Namespace) -> int:

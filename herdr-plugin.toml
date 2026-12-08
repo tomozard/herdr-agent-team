@@ -17,6 +17,8 @@ command = [
   "bin/hteam-run-pane",
   "bin/hteam-pane",
   "bin/hteam-action",
+  "bin/ht-timeout",
+  "bin/guard-bin/_common.sh",
   "bin/guard-bin/git",
   "bin/guard-bin/gh",
   "bin/guard-bin/glab",

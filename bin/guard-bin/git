@@ -7,32 +7,14 @@
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SELF_PATH="$SELF_DIR/$(basename "${BASH_SOURCE[0]}")"
+# shellcheck source=_common.sh
+source "$SELF_DIR/_common.sh"
 
-resolve_real_bin() {
-  local name="$1" candidate="${2:-}"
-  if [ -n "$candidate" ] && [ -x "$candidate" ] && [ "$candidate" != "$SELF_PATH" ] && [ "$(basename "$(dirname "$candidate")")" != "guard-bin" ]; then
-    printf '%s\n' "$candidate"
-    return 0
-  fi
-  local IFS=':' p
-  for p in ${PATH:-} /opt/homebrew/bin /usr/local/bin /usr/bin /bin; do
-    [ -n "$p" ] || continue
-    [ "$p" != "$SELF_DIR" ] || continue
-    [ "$(basename "$p")" != "guard-bin" ] || continue
-    if [ -x "$p/$name" ]; then
-      printf '%s\n' "$p/$name"
-      return 0
-    fi
-  done
-  return 1
-}
-
-REAL_GIT="$(resolve_real_bin git "${HERDR_REAL_GIT:-}" || true)"
-if [ -z "$REAL_GIT" ] || [ ! -x "$REAL_GIT" ]; then
-  echo "git: real executable is unavailable" >&2
-  exit 127
-fi
+GUARD_REAL_BIN=""
+rc=0
+guard_init_and_resolve git HERDR_REAL_GIT "$SELF_DIR" || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+REAL_GIT="$GUARD_REAL_BIN"
 ROLE="${HERDR_AGENT_ROLE:-unknown}"
 REPO_MODE="${HERDR_REPO_MODE:-read_only}"
 
@@ -124,4 +106,4 @@ if [ "$REPO_MODE" != "write" ]; then
   esac
 fi
 
-exec "$REAL_GIT" "$@"
+guard_exec_with_timeout "$SELF_DIR" "$REAL_GIT" "$@"

@@ -5,28 +5,14 @@
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SELF_PATH="$SELF_DIR/$(basename "${BASH_SOURCE[0]}")"
+# shellcheck source=_common.sh
+source "$SELF_DIR/_common.sh"
 
-resolve_real_bin() {
-  local name="$1" candidate="${2:-}"
-  if [ -n "$candidate" ] && [ -x "$candidate" ] && [ "$candidate" != "$SELF_PATH" ] && [ "$(basename "$(dirname "$candidate")")" != "guard-bin" ]; then
-    printf '%s\n' "$candidate"
-    return 0
-  fi
-  local IFS=':' p
-  for p in ${PATH:-} /opt/homebrew/bin /usr/local/bin /usr/bin /bin; do
-    [ -n "$p" ] || continue
-    [ "$p" != "$SELF_DIR" ] || continue
-    [ "$(basename "$p")" != "guard-bin" ] || continue
-    if [ -x "$p/$name" ]; then
-      printf '%s\n' "$p/$name"
-      return 0
-    fi
-  done
-  return 1
-}
-
-REAL_GH="$(resolve_real_bin gh "${HERDR_REAL_GH:-}" || true)"
+GUARD_REAL_BIN=""
+rc=0
+guard_init_and_resolve gh HERDR_REAL_GH "$SELF_DIR" || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+REAL_GH="$GUARD_REAL_BIN"
 ROLE="${HERDR_AGENT_ROLE:-unknown}"
 REPO_MODE="${HERDR_REPO_MODE:-read_only}"
 
@@ -34,11 +20,6 @@ deny() {
   echo "gh: blocked by ht policy: role=$ROLE command=$1" >&2
   exit 126
 }
-
-if [ -z "$REAL_GH" ] || [ ! -x "$REAL_GH" ]; then
-  echo "gh: real executable is unavailable" >&2
-  exit 127
-fi
 
 command_name="${1:-}"
 subcommand="${2:-}"
@@ -53,4 +34,4 @@ if [ "$REPO_MODE" != "write" ]; then
   esac
 fi
 
-exec "$REAL_GH" "$@"
+guard_exec_with_timeout "$SELF_DIR" "$REAL_GH" "$@"

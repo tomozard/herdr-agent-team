@@ -28,16 +28,17 @@ def prepare_work_branch(cwd: str, work_branch: str) -> None:
         return
     if work_branch in PROTECTED_BRANCHES:
         raise ValueError(f"Refusing protected branch as --work-branch: {work_branch}")
-    git_bin = core.find_executable("git") or "/usr/bin/git"
-    cur = subprocess.run([git_bin, "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    guard_dir = str(core.ROOT_DIR / "bin" / "guard-bin")
+    git_bin = core.find_real_binary("git", "HERDR_REAL_GIT", guard_dir) or "/usr/bin/git"
+    cur = subprocess.run([git_bin, "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True, timeout=15).stdout.strip()
     if cur == work_branch:
         return
-    exists = subprocess.run([git_bin, "-C", cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}"])
+    exists = subprocess.run([git_bin, "-C", cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}"], timeout=15)
     cmd = [git_bin, "-C", cwd, "checkout", "-q"]
     if exists.returncode != 0:
         cmd.append("-b")
     cmd.append(work_branch)
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=15)
 
 
 def main() -> int:

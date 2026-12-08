@@ -75,6 +75,11 @@ ht --transport tui
 ht stop --transport tui
 ```
 
+## การป้องกันการค้าง (Timeout & Recursion Guard)
+- ทุกคำสั่ง `git` / `gh` / `glab` ที่รันผ่าน `guard-bin` จะตรวจซ้ำไม่ให้วนเรียกตัวเอง (`HERDR_GUARD_DEPTH` สูงสุด 3 ชั้น -> exit `126`) และจำกัดเวลาทำงานอัตโนมัติผ่าน `ht-timeout`
+- ค่าเริ่มต้นของ timeout คือ `60` วินาที สามารถปรับหรือปิดได้ผ่าน `HERDR_GUARD_TIMEOUT` (เช่น `HERDR_GUARD_TIMEOUT=120` หรือ `HERDR_GUARD_TIMEOUT=0` เพื่อปิด)
+- บน macOS/Linux ที่ไม่มีคำสั่ง GNU `timeout` สามารถเรียกใช้ `ht-timeout <seconds> <command> [args...]` โดยตรงได้ (ส่งคืน exit code `124` เมื่อหมดเวลา)
+
 ## การเผยแพร่บน Herdr Plugin Marketplace (`https://herdr.dev/tui/plugins/`)
 1. เก็บ [`herdr-plugin.toml`](./herdr-plugin.toml) ไว้ที่ root ของ public GitHub repository บน branch หลัก (`main`)
 2. เพิ่ม GitHub repository topic ชื่อ **`herdr-plugin`** เพื่อให้ Herdr Marketplace ดึงรายการและแสดงปลั๊กอินอัตโนมัติ

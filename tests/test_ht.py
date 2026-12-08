@@ -1171,6 +1171,55 @@ esac
         self.assertIn("gh --version", calls)
         self.assertIn("glab --version", calls)
 
+    def test_ht_timeout_and_recursion_depth_guard(self) -> None:
+        ht_timeout = ROOT / "bin" / "ht-timeout"
+        guard_dir = ROOT / "bin" / "guard-bin"
+
+        # 1. Normal fast command passes exit code through.
+        ok = subprocess.run([str(ht_timeout), "5", "python3", "-c", "import sys; sys.exit(0)"], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0)
+
+        # 2. Hanging command times out and returns 124 cleanly.
+        hang = subprocess.run(
+            [str(ht_timeout), "0.3", "python3", "-c", "import time; time.sleep(5)"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(hang.returncode, 124)
+        self.assertIn("timed out", hang.stderr)
+
+        # 3. Recursion depth limit fails fast with exit 126.
+        env = self._env()
+        env["HERDR_AGENT_ROLE"] = "coder"
+        env["HERDR_REPO_MODE"] = "write"
+        env["HERDR_GUARD_DEPTH"] = "3"
+        env["PATH"] = f"{guard_dir}:{self.stub_bin}:/usr/bin:/bin"
+        deep = subprocess.run(["git", "--version"], env=env, capture_output=True, text=True, timeout=3)
+        self.assertEqual(deep.returncode, 126)
+        self.assertIn("recursion depth limit", deep.stderr)
+
+        # 4. guard-bin/git enforces HERDR_GUARD_TIMEOUT using ht-timeout.
+        hang_bin = self.tmp_path / "hang_bin"
+        hang_bin.mkdir(parents=True, exist_ok=True)
+        hang_git = hang_bin / "git"
+        hang_git.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+        hang_git.chmod(0o755)
+        env2 = self._env()
+        env2["HERDR_AGENT_ROLE"] = "coder"
+        env2["HERDR_REPO_MODE"] = "write"
+        env2["HERDR_REAL_GIT"] = str(hang_git)
+        env2["HERDR_GUARD_TIMEOUT"] = "0.4"
+        env2["HERDR_GUARD_DEPTH"] = "0"
+        env2["PATH"] = f"{guard_dir}:/usr/bin:/bin"
+        timed = subprocess.run([str(guard_dir / "git"), "status"], env=env2, capture_output=True, text=True, timeout=5)
+        self.assertEqual(timed.returncode, 124)
+
+    def test_run_json_cmd_timeout_raises_runtime_error(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            core.run_json_cmd([sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.2)
+        self.assertIn("timed out", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
