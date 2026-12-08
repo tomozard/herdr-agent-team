@@ -4,7 +4,29 @@
 
 set -euo pipefail
 
-REAL_GH="${HERDR_REAL_GH:-}"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_PATH="$SELF_DIR/$(basename "${BASH_SOURCE[0]}")"
+
+resolve_real_bin() {
+  local name="$1" candidate="${2:-}"
+  if [ -n "$candidate" ] && [ -x "$candidate" ] && [ "$candidate" != "$SELF_PATH" ] && [ "$(basename "$(dirname "$candidate")")" != "guard-bin" ]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  local IFS=':' p
+  for p in ${PATH:-} /opt/homebrew/bin /usr/local/bin /usr/bin /bin; do
+    [ -n "$p" ] || continue
+    [ "$p" != "$SELF_DIR" ] || continue
+    [ "$(basename "$p")" != "guard-bin" ] || continue
+    if [ -x "$p/$name" ]; then
+      printf '%s\n' "$p/$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+REAL_GH="$(resolve_real_bin gh "${HERDR_REAL_GH:-}" || true)"
 ROLE="${HERDR_AGENT_ROLE:-unknown}"
 REPO_MODE="${HERDR_REPO_MODE:-read_only}"
 

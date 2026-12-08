@@ -1253,6 +1253,41 @@ def clear_tracked_spaces(keep_control: bool = False) -> None:
     sf.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _is_guard_bin_file(path_str: str, guard_dir: str) -> bool:
+    """Return True if path_str points inside any guard-bin wrapper directory."""
+    if not path_str:
+        return False
+    p = Path(os.path.abspath(os.path.expanduser(path_str)))
+    return p.parent.name == "guard-bin" or os.path.realpath(p.parent) == os.path.realpath(guard_dir)
+
+
+def find_real_binary(name: str, env_override: str, guard_dir: str) -> str:
+    """Resolve the real executable for name, skipping any guard-bin wrapper directories."""
+    override_val = os.environ.get(env_override, "").strip()
+    if override_val and os.path.isfile(override_val) and os.access(override_val, os.X_OK) and not _is_guard_bin_file(override_val, guard_dir):
+        return override_val
+
+    guard_real = os.path.realpath(guard_dir)
+    search_dirs: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep) + [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.local/bin"),
+        "/usr/bin",
+        "/bin",
+    ]:
+        if not entry:
+            continue
+        if Path(entry).name == "guard-bin" or os.path.realpath(entry) == guard_real:
+            continue
+        if entry not in search_dirs:
+            search_dirs.append(entry)
+
+    clean_path = os.pathsep.join(search_dirs)
+    found = shutil.which(name, path=clean_path)
+    return found or ""
+
+
 def wrap_guarded_env(
     role: str,
     repo_mode: str,
@@ -1262,12 +1297,24 @@ def wrap_guarded_env(
 ) -> list[str]:
     """Wrap command with guard-bin PATH and role policy env vars."""
     guard_dir = str(ROOT_DIR / "bin" / "guard-bin")
-    real_git = find_executable("git") or "/usr/bin/git"
-    real_gh = find_executable("gh") or ""
-    real_glab = find_executable("glab") or ""
+    real_git = find_real_binary("git", "HERDR_REAL_GIT", guard_dir) or "/usr/bin/git"
+    real_gh = find_real_binary("gh", "HERDR_REAL_GH", guard_dir)
+    real_glab = find_real_binary("glab", "HERDR_REAL_GLAB", guard_dir)
     bin_dir = str(ROOT_DIR / "bin")
-    cur_path = os.environ.get("PATH", "/usr/bin:/bin")
-    new_path = f"{guard_dir}:{bin_dir}:/opt/homebrew/bin:/usr/local/bin:{os.path.expanduser('~/.local/bin')}:{cur_path}"
+
+    guard_real = os.path.realpath(guard_dir)
+    path_parts: list[str] = [guard_dir, bin_dir]
+    for entry in (
+        ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")]
+        + os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+    ):
+        if not entry:
+            continue
+        if os.path.realpath(entry) == guard_real or Path(entry).name == "guard-bin":
+            continue
+        if entry not in path_parts:
+            path_parts.append(entry)
+    new_path = os.pathsep.join(path_parts)
 
     transport = resolve_transport(cfg=None)
     env_pairs = {

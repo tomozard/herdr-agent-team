@@ -1136,6 +1136,41 @@ esac
             self.assertEqual(rt_res, "claude")
             self.assertEqual(model_res, "")
 
+    def test_nested_wrap_guarded_env_no_guard_bin_recursion(self) -> None:
+        from unittest import mock
+
+        guard_dir = ROOT / "bin" / "guard-bin"
+        poisoned_env = {
+            "PATH": f"{guard_dir}:{self.stub_bin}:/usr/bin:/bin",
+            "HERDR_REAL_GIT": str(guard_dir / "git"),
+            "HERDR_REAL_GH": str(guard_dir / "gh"),
+            "HERDR_REAL_GLAB": str(guard_dir / "glab"),
+        }
+        with mock.patch.dict(os.environ, poisoned_env, clear=False):
+            cmd = core.wrap_guarded_env("coder", "write", {}, ["git", "status"])
+        env_map = dict(item.split("=", 1) for item in cmd[1:] if "=" in item and not item.startswith("-"))
+        self.assertNotIn("guard-bin", env_map["HERDR_REAL_GIT"])
+        self.assertNotIn("guard-bin", env_map["HERDR_REAL_GH"])
+        self.assertNotIn("guard-bin", env_map["HERDR_REAL_GLAB"])
+        # Note: PATH starts with guard_dir once and skips duplicate guard-bin entries from parent PATH.
+        self.assertEqual(env_map["PATH"].split(":").count(str(guard_dir)), 1)
+
+        # Even if guard-bin/git is called directly with poisoned HERDR_REAL_GIT pointing to itself, it must not loop!
+        env = self._env()
+        env["HERDR_AGENT_ROLE"] = "coder"
+        env["HERDR_REPO_MODE"] = "write"
+        env["HERDR_REAL_GIT"] = str(guard_dir / "git")
+        env["HERDR_REAL_GH"] = str(guard_dir / "gh")
+        env["HERDR_REAL_GLAB"] = str(guard_dir / "glab")
+        env["PATH"] = f"{guard_dir}:{self.stub_bin}:/usr/bin:/bin"
+        subprocess.run(["git", "--version"], env=env, capture_output=True, text=True, check=True, timeout=3)
+        subprocess.run(["gh", "--version"], env=env, capture_output=True, text=True, check=True, timeout=3)
+        subprocess.run(["glab", "--version"], env=env, capture_output=True, text=True, check=True, timeout=3)
+        calls = self.call_log.read_text(encoding="utf-8")
+        self.assertIn("git --version", calls)
+        self.assertIn("gh --version", calls)
+        self.assertIn("glab --version", calls)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
