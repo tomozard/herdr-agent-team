@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""hteam-spawn — Flexible subordinate launcher for PM (fast / review / full modes)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hteam_core as core  # noqa: E402
+
+MODE_ALLOWED_ROLES = {
+    "explore": {"investigator", "researcher", "sa"},
+    "quick": {"coder", "refactor", "documenter"},
+    "fix": {"coder", "refactor", "reviewer", "investigator", "documenter"},
+    "implement": {"sa", "researcher", "investigator", "coder", "refactor", "reviewer", "tester", "documenter"},
+}
+WRITER_ROLES = {"coder", "refactor"}
+PROTECTED_BRANCHES = {"main", "master", "dev", "uat", "prod"}
+
+
+def prepare_work_branch(cwd: str, work_branch: str) -> None:
+    if not work_branch:
+        return
+    if work_branch in PROTECTED_BRANCHES:
+        raise ValueError(f"Refusing protected branch as --work-branch: {work_branch}")
+    git_bin = core.find_executable("git") or "/usr/bin/git"
+    cur = subprocess.run([git_bin, "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    if cur == work_branch:
+        return
+    exists = subprocess.run([git_bin, "-C", cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}"])
+    cmd = [git_bin, "-C", cwd, "checkout", "-q"]
+    if exists.returncode != 0:
+        cmd.append("-b")
+    cmd.append(work_branch)
+    subprocess.run(cmd, check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="hteam-spawn")
+    parser.add_argument("role", help="Subordinate role (coder, reviewer, tester, ...)")
+    parser.add_argument("brief", help="Path to brief file")
+    parser.add_argument("--project", required=True, help="Project slug")
+    parser.add_argument("--cwd", required=True, help="Working directory")
+    parser.add_argument(
+        "--controller",
+        default=os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID", ""),
+        help="Controller terminal/pane id",
+    )
+    parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    parser.add_argument("--mode", default="", help="Project mode: explore, quick, fix, implement, or auto")
+    parser.add_argument("--runtime", default="", help="Runtime override (agy|pi|claude|opencode|codex)")
+    parser.add_argument("--model", default="", help="Model override")
+    parser.add_argument("--work-branch", default="", help="Feature branch to create/checkout for writers")
+    parser.add_argument("--knowledge-source", choices=["repository", "vault"], default="repository", help="Task source: repository or vault")
+    parser.add_argument("--vault-read-scope", default="", help="Readable descendant path under vault root (investigator only)")
+    parser.add_argument("--vault-write-scope", default="", help="Writable note/log path under vault root (documenter only)")
+    parser.add_argument("--vault-path", default="", help="Vault root directory override")
+    parser.add_argument("--activity-log", default="", help="OKF activity log path override")
+    parser.add_argument("--dry-run", action="store_true", help="Print launch JSON without spawning")
+    args = parser.parse_args()
+
+    brief_path = Path(args.brief)
+    if not brief_path.is_file():
+        print(f"hteam-spawn: brief not readable: {brief_path}", file=sys.stderr)
+        return 2
+    brief_text = brief_path.read_text(encoding="utf-8")
+
+    cfg = core.load_config()
+    decision_info = None
+    try:
+        mode = core.normalize_workflow_mode(
+            args.mode or os.environ.get("HERDR_PROJECT_MODE", ""),
+            default=cfg.get("default_workflow_mode", "fix"),
+            allow_auto=True,
+        )
+        if mode == "auto":
+            decision_info = core.decide_project_mode(brief_text, cfg)
+            mode = decision_info["mode"]
+    except ValueError as exc:
+        print(f"hteam-spawn: {exc}", file=sys.stderr)
+        return 2
+    allowed = MODE_ALLOWED_ROLES[mode]
+    if args.role not in allowed:
+        print(
+            f"hteam-spawn: role '{args.role}' is not enabled in mode '{mode}' (allowed: {sorted(allowed)})",
+            file=sys.stderr,
+        )
+        return 2
+
+    transport = core.resolve_transport(args.transport, cfg)
+    vault_path, activity_log = core.resolve_vault_paths(cfg, args.vault_path, args.activity_log)
+    knowledge_source = args.knowledge_source
+    resolved_read_scope = ""
+    resolved_write_scope = ""
+
+    if knowledge_source == "repository" and (args.vault_read_scope or args.vault_write_scope):
+        print(
+            "hteam-spawn: --vault-read-scope and --vault-write-scope require --knowledge-source vault",
+            file=sys.stderr,
+        )
+        return 2
+
+    if knowledge_source == "vault":
+        try:
+            if args.role == "investigator":
+                if args.vault_write_scope:
+                    raise ValueError("investigator is read-only and cannot use --vault-write-scope")
+                resolved_read_scope = core.validate_vault_read_scope(vault_path, args.vault_read_scope)
+            elif args.role == "documenter":
+                if args.vault_read_scope:
+                    raise ValueError("use investigator for --vault-read-scope, documenter uses --vault-write-scope")
+                resolved_write_scope = core.validate_vault_write_scope(
+                    vault_path, args.vault_write_scope, activity_log
+                )
+            else:
+                raise ValueError(
+                    f"--knowledge-source vault is restricted to investigator (read) and documenter (write), got '{args.role}'"
+                )
+        except ValueError as exc:
+            print(f"hteam-spawn: {exc}", file=sys.stderr)
+            return 2
+
+    if not args.dry_run and not args.controller:
+        print("hteam-spawn: --controller <id> (or $HC_TERMINAL_ID / $HERDR_PANE_ID) is required", file=sys.stderr)
+        return 2
+
+    try:
+        rt, model = core.resolve_role_selection(args.role, cfg, args.runtime, args.model, fallback_missing=True)
+        if not args.dry_run and args.role in WRITER_ROLES and args.work_branch:
+            prepare_work_branch(args.cwd, args.work_branch)
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        print(f"hteam-spawn: {exc}", file=sys.stderr)
+        return 2
+
+    repo_mode = "write" if args.role in WRITER_ROLES else "read_only"
+    role_prompt = core.load_role_prompt(args.role)
+    controller = args.controller or "none"
+    report_cmd = (
+        f"herdr pane send-text {controller} \"<message>\" && herdr pane send-keys {controller} enter"
+        if transport == "tui"
+        else f"hc send {controller} \"<message>\""
+    )
+    runtime_kind = "Herdr TUI child pane" if transport == "tui" else "Herdr Core child terminal"
+    vault_lines = ""
+    if knowledge_source == "vault":
+        if resolved_read_scope:
+            vault_lines = (
+                f"- Knowledge source: vault (READ-ONLY scoped)\n"
+                f"- Vault root: {vault_path}\n"
+                f"- Approved read scope: {resolved_read_scope}\n"
+                f"- Rule: Read ONLY within approved read scope; do NOT scan vault root or mutate vault.\n"
+            )
+        elif resolved_write_scope:
+            vault_lines = (
+                f"- Knowledge source: vault (SCOPED DOC WRITE)\n"
+                f"- Vault root: {vault_path}\n"
+                f"- Activity log (OKF log.md, no frontmatter, # Update Log): {activity_log}\n"
+                f"- Approved write target: {resolved_write_scope}\n"
+                f"- Rule: Edit ONLY approved write target; other new Vault notes must have YAML frontmatter with non-empty `type:`.\n"
+            )
+    footer = (
+        f"\n---\nRuntime ({runtime_kind})\n"
+        f"- Role: {args.role} (mode={mode}, repo_mode={repo_mode}, knowledge_source={knowledge_source})\n"
+        f"{vault_lines}"
+        f"- Report back to controller `{controller}` using: {report_cmd}\n"
+    )
+    label = f"{args.role}-{args.project}"
+    agent_argv, extra_env = core.build_agent_argv(
+        role=args.role,
+        runtime=rt,
+        model=model,
+        label=label,
+        cwd=args.cwd,
+        role_prompt=role_prompt,
+        initial_prompt=brief_text + footer,
+    )
+    extra_env["HT_CONFIG"] = str(core.resolve_config_path())
+    extra_env["HT_STATE_DIR"] = str(core.sessions_file().parent)
+    extra_env["HERDR_TEAM_TRANSPORT"] = transport
+    extra_env["HERDR_TEAM_VAULT_PATH"] = vault_path
+    extra_env["HERDR_VAULT_LOG"] = activity_log
+    extra_env["HERDR_KNOWLEDGE_SOURCE"] = knowledge_source
+    if resolved_read_scope:
+        extra_env["HERDR_VAULT_READ_SCOPE"] = resolved_read_scope
+    if resolved_write_scope:
+        extra_env["HERDR_VAULT_WRITE_SCOPE"] = resolved_write_scope
+    full_argv = core.wrap_guarded_env(args.role, repo_mode, extra_env, agent_argv)
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "transport": transport,
+                    "role": args.role,
+                    "mode": mode,
+                    "repo_mode": repo_mode,
+                    "knowledge_source": knowledge_source,
+                    "vault_path": vault_path,
+                    "activity_log": activity_log,
+                    "vault_read_scope": resolved_read_scope,
+                    "vault_write_scope": resolved_write_scope,
+                    "runtime": rt,
+                    "model": model,
+                    "controller": controller,
+                    "argv": full_argv,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if transport == "tui":
+        herdr = core.herdr_tui_bin()
+        pane_id = core.tui_split_and_run(
+            args.cwd,
+            full_argv,
+            direction="right",
+            target_pane=controller,
+            label=label,
+            focus=False,
+            herdr=herdr,
+        )
+        print(
+            json.dumps(
+                {
+                    "transport": "tui",
+                    "role": args.role,
+                    "mode": mode,
+                    "runtime": rt,
+                    "model": model,
+                    "pane_id": pane_id,
+                    "terminal": pane_id,
+                    "parent": controller,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    hc = core.hc_bin()
+    cmd = [
+        hc,
+        "run",
+        "--bg",
+        "--name",
+        label,
+        "--cwd",
+        args.cwd,
+        "--parent",
+        controller,
+        "--label",
+        f"role={args.role}",
+        "--label",
+        f"project={args.project}",
+        "--label",
+        f"mode={mode}",
+        "--",
+    ] + full_argv
+    res = core.run_json_cmd(cmd)
+    print(json.dumps({"transport": "app", "role": args.role, "mode": mode, "runtime": rt, "model": model, "terminal": res.get("address", ""), "parent": controller}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

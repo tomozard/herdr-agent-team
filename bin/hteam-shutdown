@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""hteam-shutdown — Close Herdr App team panels/spaces cleanly without touching user spaces."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hteam_core as core  # noqa: E402
+
+
+def find_space_and_tab_for_terminal(spaces: list[dict], terminal_id: str) -> tuple[dict | None, dict | None]:
+    for sp in spaces:
+        for tab in sp.get("tabs") or []:
+            for term in tab.get("terminals") or []:
+                if term.get("terminal") == terminal_id or term.get("id") == terminal_id:
+                    return sp, tab
+    return None, None
+
+
+def close_terminal_panel(app: str, terminal_id: str, dry_run: bool = False) -> int:
+    time.sleep(0.3)
+    spaces = core.run_json_cmd([app, "ls"]).get("spaces") or []
+    sp, tab = find_space_and_tab_for_terminal(spaces, terminal_id)
+    if not sp or not tab:
+        return 0
+    if len(sp.get("tabs") or []) <= 1:
+        cmd = [app, "do", "space.close", json.dumps({"id": sp["id"], "confirmed": True})]
+    else:
+        cmd = [app, "do", "tab.close", json.dumps({"id": tab["id"], "confirmed": True})]
+    if dry_run:
+        print(json.dumps({"would_run": cmd}))
+        return 0
+    core.run_json_cmd(cmd)
+    return 0
+
+
+def collect_team_spaces(spaces: list[dict], control_space_name: str, tracked_ids: set[str]) -> tuple[list[dict], list[dict]]:
+    project_spaces: list[dict] = []
+    control_spaces: list[dict] = []
+    for sp in spaces:
+        sp_id = sp.get("id") or ""
+        sp_name = sp.get("name") or ""
+        tabs = sp.get("tabs") or []
+        tab_names = {t.get("name") or "" for t in tabs}
+        is_control = sp_name == control_space_name or "orchestrator" in tab_names
+        is_project = (
+            sp_id in tracked_ids
+            or any(name.startswith("manager-") for name in tab_names)
+        )
+        if is_control:
+            control_spaces.append(sp)
+        elif is_project:
+            project_spaces.append(sp)
+    return project_spaces, control_spaces
+
+
+def close_tui_pane(herdr: str, pane_id: str, dry_run: bool = False) -> int:
+    time.sleep(0.3)
+    cmd = [herdr, "pane", "close", pane_id]
+    if dry_run:
+        print(json.dumps({"would_run": cmd}))
+        return 0
+    try:
+        core.run_json_cmd(cmd)
+    except RuntimeError:
+        pass
+    return 0
+
+
+def collect_tui_workspaces(
+    herdr: str,
+    control_space_name: str,
+    tracked_entries: dict[str, dict[str, str]],
+) -> tuple[list[dict], list[dict]]:
+    workspaces = core.tui_run_json(["workspace", "list"], herdr).get("workspaces") or []
+    project_ws: list[dict] = []
+    control_ws: list[dict] = []
+    for ws in workspaces:
+        ws_id = str(ws.get("workspace_id") or "")
+        ws_label = str(ws.get("label") or "")
+        entry = tracked_entries.get(ws_id) or {}
+        tab_labels: set[str] = set()
+        if ws_id:
+            try:
+                tabs = core.tui_run_json(["tab", "list", "--workspace", ws_id], herdr).get("tabs") or []
+                tab_labels = {str(t.get("label") or "") for t in tabs}
+            except RuntimeError:
+                pass
+        is_control = ws_label == control_space_name or entry.get("kind") == "control"
+        is_project = (
+            entry.get("kind") == "project"
+            or any(lbl.startswith("manager-") for lbl in tab_labels)
+        )
+        if is_control:
+            control_ws.append(ws)
+        elif is_project:
+            project_ws.append(ws)
+    return project_ws, control_ws
+
+
+def _detach_cmd(cmd: list[str]) -> None:
+    subprocess.Popen(
+        ["sh", "-c", 'sleep 0.4; "$0" "$@"', *cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="hteam-shutdown")
+    parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    parser.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
+    parser.add_argument("--close-terminal", metavar="TID", help="Close only the Herdr App tab/space hosting TID")
+    parser.add_argument("--close-pane", metavar="PANE_ID", help="Close only the Herdr TUI pane PANE_ID")
+    parser.add_argument("--dry-run", action="store_true", help="Print actions without closing panels")
+    args = parser.parse_args()
+
+    cfg = core.load_config()
+    transport = core.resolve_transport(args.transport, cfg)
+
+    if args.close_pane:
+        return close_tui_pane(core.herdr_tui_bin(), args.close_pane, dry_run=args.dry_run)
+
+    if args.close_terminal:
+        return close_terminal_panel(core.herdr_app_bin(), args.close_terminal, dry_run=args.dry_run)
+
+    control_name = cfg.get("space_name") or "Herdr Team"
+
+    if transport == "tui":
+        herdr = core.herdr_tui_bin()
+        tracked_entries = core.load_tracked_space_entries()
+        project_ws, control_ws = collect_tui_workspaces(herdr, control_name, tracked_entries)
+        self_ws_id = os.environ.get("HERDR_WORKSPACE_ID", "")
+        closed: list[str] = []
+        for ws in project_ws:
+            ws_id = str(ws.get("workspace_id") or "")
+            label = str(ws.get("label") or ws_id)
+            if args.dry_run:
+                closed.append(f"project:{label}")
+            elif ws_id == self_ws_id:
+                _detach_cmd([herdr, "workspace", "close", ws_id])
+                closed.append(f"{label} (closing)")
+            else:
+                core.run_json_cmd([herdr, "workspace", "close", ws_id])
+                closed.append(label)
+
+        if not args.keep_orchestrator:
+            for ws in control_ws:
+                ws_id = str(ws.get("workspace_id") or "")
+                label = str(ws.get("label") or ws_id)
+                if args.dry_run:
+                    closed.append(f"control:{label}")
+                elif ws_id == self_ws_id:
+                    _detach_cmd([herdr, "workspace", "close", ws_id])
+                    closed.append(f"{label} (closing)")
+                else:
+                    core.run_json_cmd([herdr, "workspace", "close", ws_id])
+                    closed.append(label)
+
+        if not args.dry_run:
+            core.clear_tracked_spaces(keep_control=args.keep_orchestrator)
+
+        print(json.dumps({"transport": "tui", "closed": closed, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
+        return 0
+
+    app = core.herdr_app_bin()
+    tracked = core.load_tracked_spaces()
+    spaces = core.run_json_cmd([app, "ls"]).get("spaces") or []
+
+    project_spaces, control_spaces = collect_team_spaces(spaces, control_name, tracked)
+    self_tid = os.environ.get("HC_TERMINAL_ID", "")
+    self_sp, _ = find_space_and_tab_for_terminal(spaces, self_tid) if self_tid else (None, None)
+    self_sp_id = self_sp.get("id") if self_sp else ""
+
+    closed: list[str] = []
+    for sp in project_spaces:
+        cmd = [app, "do", "space.close", json.dumps({"id": sp["id"], "confirmed": True})]
+        if args.dry_run:
+            closed.append(f"project:{sp.get('name') or sp['id']}")
+        else:
+            core.run_json_cmd(cmd)
+            closed.append(sp.get("name") or sp["id"])
+
+    if not args.keep_orchestrator:
+        for sp in control_spaces:
+            cmd = [app, "do", "space.close", json.dumps({"id": sp["id"], "confirmed": True})]
+            if args.dry_run:
+                closed.append(f"control:{sp.get('name') or sp['id']}")
+            elif sp["id"] == self_sp_id:
+                _detach_cmd(cmd)
+                closed.append(f"{sp.get('name') or sp['id']} (closing)")
+            else:
+                core.run_json_cmd(cmd)
+                closed.append(sp.get("name") or sp["id"])
+
+    if not args.dry_run:
+        core.clear_tracked_spaces(keep_control=args.keep_orchestrator)
+
+    print(json.dumps({"transport": "app", "closed": closed, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

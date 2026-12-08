@@ -1,0 +1,81 @@
+# Herdr Agent Team (`ht`)
+
+ระบบประสานงานทีม Agent สำหรับ **Herdr TUI (`herdr` 0.9+)** และ **Herdr Desktop App (`herdr-app` + `hc`)** พร้อมระบบเลือก Runtime/Model, Model Locks, Guard ความปลอดภัยสำหรับ Git/PR/MR, Knowledge Vault และ Decision Model
+
+## ฟีเจอร์หลัก
+1. **รองรับทั้ง Herdr TUI Plugin และ Herdr Desktop App**
+   - ใช้งานผ่าน Plugin Actions/Panes ใน `herdr` หรือสั่งตรงจากเทอร์มินัลด้วย `ht`
+2. **เลือก Runtime & Model ได้เองทุกบทบาท**
+   - รองรับ `agy`, `pi`, `claude`, `opencode`, `codex`
+   - เลือกตอนเปิด (`ht --pick`), ระบุผ่าน flag (`--runtime`, `--manager-runtime`), หรือตั้งค่าถาวร (`ht config`)
+3. **ล็อกบทบาทและบล็อกโมเดล/Provider (`ht lock`)**
+   - บล็อกโมเดลหรือ provider (`--block-model`, `--block-provider`)
+   - ล็อกบทบาทให้อยู่กับ runtime/model ที่กำหนด (`--lock-role`)
+4. **Read-Only Git / PR / MR Guards (`guard-bin`)**
+   - อนุญาตให้บทบาท `orchestrator` / `pm` รันคำสั่งอ่านอย่างเดียวได้ครบ (`git status`, `git diff`, `git log`, `git show`, `git branch`, `git merge-base`, `git rev-list`, `git ls-remote`, safe `git fetch`, `gh pr list|view|checks|status`, `glab mr list|view`) โดยบล็อก `commit` / `push` / `merge` / `checkout`
+5. **จัดการ Workspace Root & ลงทะเบียนโปรเจกต์ (`ht projects` / `ht register`)**
+   - ตั้ง `workspace_root` และ `registry_path` ได้ใน `ht config` (`w`) — ค่าเริ่มต้นของ registry, cwd และ vault จะอิงตาม `workspace_root`
+   - ลงทะเบียนโปรเจกต์ใหม่เข้า `workspace-registry.yaml` ได้ทันทีด้วย `ht register <path>`, `ht projects add|remove`, หรือสแกนหา git repo อัตโนมัติด้วย `ht projects scan` (และจัดการผ่านเมนู `[p]` ใน `ht config`)
+6. **Knowledge Vault & OKF Activity Log (`ht vault`)**
+   - เก็บและกำหนด path ของ Vault (`vault_path`, ค่าเริ่มต้น `<workspace_root>/vault`) และ Activity Log (`log.md`) ใน `ht config` (`v`) หรือ `ht vault init`
+   - **PM อ่านและค้นหา Vault ได้เอง:** PM รู้ตำแหน่งและโครงสร้าง Vault ตั้งแต่ออกสตาร์ต และค้นหาข้อมูลด้วย `ht vault list` / `ht vault search "<คำค้น>"` หรืออ่านโน้ตตรงๆ ได้ทันที (หรือมอบหมาย `investigator` ด้วย `--knowledge-source vault --vault-read-scope <subpath>` สำหรับการสืบค้นเชิงลึก)
+   - **บันทึกแบบจำกัดขอบเขต (`documenter`):** เรียกผ่าน `hteam-spawn documenter ... --knowledge-source vault --vault-write-scope <note-or-log.md>` เพื่อบันทึกโน้ตหรืออัปเดต `log.md` (OKF `# Update Log` ไม่มี frontmatter; โน้ตใหม่มี YAML frontmatter `type:`)
+7. **5 โหมดงานตามลักษณะโปรเจกต์ (`explore` / `quick` / `fix` / `implement` / `auto`)**
+   - `explore`: สำรวจและเช็กสถานะอย่างเดียว (`investigator`, `researcher`, `sa` — ห้ามแก้โค้ด)
+   - `quick`: ปรับเล็กน้อยโดยตรง เช่น เปลี่ยนสี/แก้ข้อความ (`coder`, `refactor`, `documenter` — ไม่ต้องผ่าน `reviewer` หรือ `tester`)
+   - `fix` *(ค่าเริ่มต้นสำรอง)*: แก้บั๊ก + ให้ `reviewer` ตรวจ diff อีกชั้น (ยังไม่รัน `tester` เต็มลูป)
+   - `implement`: พัฒนาเต็มลูปครบทีม (`sa`, `coder`, `reviewer`, `tester`, `documenter`, ...)
+   - `auto`: ใช้ Decision Model (`opencode-go`, `opencode`, `openai`, `gemini`, `jev`, `subq` `subq-snap-1.3`) ช่วยตัดสินโหมดให้อัตโนมัติตามคำสั่งงาน (ตั้งค่าใน `ht config` → `d`)
+
+## การติดตั้งและการใช้งาน
+
+### 1. ติดตั้งเป็น Herdr TUI Plugin (สำหรับทุกเครื่อง — macOS / Linux)
+ต้องมี `herdr` (0.9.0+), `python3`, และ CLI agent อย่างน้อย 1 ตัว (`claude`, `pi`, `agy`, `opencode`, หรือ `codex` — บทบาทที่ไม่ได้ติดตั้ง CLI ไว้จะ fallback ไปใช้ CLI ที่เครื่องมีให้อัตโนมัติ)
+```bash
+herdr plugin install tomozard/herdr-agent-team -y
+```
+จากนั้นเปิด `herdr` แล้วเรียก Action **`Start Agent Team`**, **`Configure Agent Team`**, หรือ **`Stop Agent Team`** (หรือรัน `herdr plugin action invoke --plugin herdr.agent-team start-team`)
+
+*(หากเครื่องใหม่ยังไม่มีไฟล์ `workspace-registry.yaml` หรือ `vault` สามารถสั่ง `ht config` → `w`/`p`/`v` หรือรัน `ht vault init` และ `ht projects scan` จากใน plugin / terminal ได้เลย)*
+
+### 2. ใช้งานผ่านคำสั่ง `ht` บน CLI
+```bash
+# สร้าง symlink ~/.local/bin/ht (ทำครั้งเดียว)
+./bin/ht install
+
+# ตั้งค่าและสร้างโฟลเดอร์ Vault + log.md เริ่มต้น และค้นหาข้อมูล
+ht vault init
+ht vault status
+ht vault list
+ht vault search "auth"
+
+# ลงทะเบียนโปรเจกต์เข้า workspace-registry.yaml หรือสแกนจาก workspace_root
+ht projects scan
+ht register /path/to/my-project --name my-project
+ht projects list
+
+# เช็กความพร้อมของ Herdr, Vault, CLI และโมเดลบนเครื่อง
+ht check
+
+# เปิดทีมพร้อมเมนูเลือก Runtime ของ Orchestrator และ Manager
+ht --pick
+
+# หรือระบุตรงๆ
+ht --runtime agy --manager-runtime claude --vault-path ~/Workspaces/vault
+
+# ตั้งค่าถาวร (Role, Decision Model, Locks, Default Mode, Vault)
+ht config
+
+# ล็อก/บล็อกโมเดล
+ht lock --block-model "claude-opus-*" --block-provider antigravity
+ht lock --lock-role pm claude --model sonnet
+
+# เลือก transport แบบระบุตรงๆ (auto | app | tui)
+ht --transport tui
+ht stop --transport tui
+```
+
+## การเผยแพร่บน Herdr Plugin Marketplace (`https://herdr.dev/tui/plugins/`)
+1. เก็บ [`herdr-plugin.toml`](./herdr-plugin.toml) ไว้ที่ root ของ public GitHub repository บน branch หลัก (`main`)
+2. เพิ่ม GitHub repository topic ชื่อ **`herdr-plugin`** เพื่อให้ Herdr Marketplace ดึงรายการและแสดงปลั๊กอินอัตโนมัติ
+3. Config และ State ของปลั๊กอินจัดเก็บผ่าน `HERDR_PLUGIN_CONFIG_DIR` / `HERDR_PLUGIN_STATE_DIR` จึงไม่สูญหายเมื่ออัปเดตปลั๊กอิน

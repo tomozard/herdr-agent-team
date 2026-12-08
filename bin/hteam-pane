@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Entrypoint for Herdr TUI [[panes]] (runs interactive agent/config directly inside the plugin PTY).
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODE="${1:-orchestrator}"
+shift || true
+
+export HERDR_TEAM_TRANSPORT="tui"
+
+case "$MODE" in
+  orchestrator)
+    exec "$BIN_DIR/ht" start --transport tui --inline "$@"
+    ;;
+  config|configure)
+    exec "$BIN_DIR/ht" config "$@"
+    ;;
+  *)
+    echo "hteam-pane: unknown mode '$MODE' (expected orchestrator|config)" >&2
+    exit 2
+    ;;
+esac

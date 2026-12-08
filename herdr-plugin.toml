@@ -1,0 +1,58 @@
+id = "herdr.agent-team"
+name = "Herdr Agent Team"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+platforms = ["macos", "linux"]
+description = "Multi-agent orchestration (explore/quick/fix/implement/auto) with decision-model routing, model locks, and safe git/gh/glab guards for Herdr."
+
+[[build]]
+command = [
+  "chmod",
+  "+x",
+  "bin/ht",
+  "bin/hteam-open-project",
+  "bin/hteam-spawn",
+  "bin/hteam-decide",
+  "bin/hteam-shutdown",
+  "bin/hteam-run-pane",
+  "bin/hteam-pane",
+  "bin/hteam-action",
+  "bin/guard-bin/git",
+  "bin/guard-bin/gh",
+  "bin/guard-bin/glab",
+]
+
+[[actions]]
+id = "start-team"
+title = "Start Agent Team"
+description = "Open the Agent Team Orchestrator tab in the current workspace or Herdr session."
+contexts = ["global", "workspace", "tab", "pane"]
+command = ["bin/hteam-action", "start"]
+
+[[actions]]
+id = "configure-team"
+title = "Configure Agent Team"
+description = "Open interactive Agent Team settings (models, decision model, locks, workflow mode)."
+contexts = ["global", "workspace", "tab", "pane"]
+command = ["bin/hteam-action", "configure"]
+
+[[actions]]
+id = "stop-team"
+title = "Stop Agent Team"
+description = "Shut down tracked Agent Team workspaces and panes cleanly."
+contexts = ["global", "workspace", "tab", "pane"]
+command = ["bin/hteam-action", "stop"]
+
+[[panes]]
+id = "orchestrator"
+title = "Agent Team Orchestrator"
+description = "Interactive Orchestrator pane running inside Herdr."
+placement = "tab"
+command = ["bin/hteam-pane", "orchestrator"]
+
+[[panes]]
+id = "configure"
+title = "Agent Team Config"
+description = "Interactive configuration wizard for Agent Team roles, decision model, and locks."
+placement = "overlay"
+command = ["bin/hteam-pane", "config"]

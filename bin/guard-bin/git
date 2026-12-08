@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Read-only-safe Git guard for ht:
+# - Allows PM/Orchestrator to inspect status, log, diff, branches, ls-remote,
+#   merge-base, and safe read-only fetch (to check UAT/dev merge state).
+# - Blocks all write/history/remote mutations for read_only roles.
+
+set -euo pipefail
+
+REAL_GIT="${HERDR_REAL_GIT:-/usr/bin/git}"
+ROLE="${HERDR_AGENT_ROLE:-unknown}"
+REPO_MODE="${HERDR_REPO_MODE:-read_only}"
+
+deny() {
+  echo "git: blocked by ht policy: role=$ROLE command=$1" >&2
+  exit 126
+}
+
+subcommand=""
+args=("$@")
+index=0
+while [ "$index" -lt "${#args[@]}" ]; do
+  arg="${args[$index]}"
+  case "$arg" in
+    -C|-c|--git-dir|--work-tree|--namespace|--config-env)
+      index=$((index + 2))
+      ;;
+    --git-dir=*|--work-tree=*|--namespace=*|--config-env=*|--no-pager|--paginate|--literal-pathspecs|--no-optional-locks)
+      index=$((index + 1))
+      ;;
+    -*)
+      index=$((index + 1))
+      ;;
+    *)
+      subcommand="$arg"
+      break
+      ;;
+  esac
+done
+
+if [ "$REPO_MODE" != "write" ]; then
+  case "$subcommand" in
+    add|am|apply|checkout|cherry-pick|clean|commit|merge|mv|pull|push|rebase|reset|restore|revert|rm|stash|switch|update-index|update-ref|reflog|gc|maintenance|prune|replace|notes)
+      deny "$subcommand"
+      ;;
+    fetch)
+      # Allow safe remote-tracking updates (e.g. `git fetch origin` or `git fetch --all`)
+      # so PM can verify merged branches on origin/uat; block local ref overwrites.
+      for arg in "${args[@]:$((index + 1))}"; do
+        case "$arg" in
+          -u|--update-head-ok|--force|-f|*:*|--upload-pack=*|--exec=*)
+            deny "unsafe fetch argument: $arg"
+            ;;
+        esac
+      done
+      ;;
+    remote)
+      for arg in "${args[@]:$((index + 1))}"; do
+        case "$arg" in
+          -v) ;;
+          get-url|show) break ;;
+          *) deny "remote mutation or unsupported inspection" ;;
+        esac
+      done
+      ;;
+    branch)
+      for arg in "${args[@]:$((index + 1))}"; do
+        case "$arg" in
+          -d|-D|-m|-M|-c|-C|--delete|--move|--copy|--edit-description|--set-upstream-to=*|--unset-upstream)
+            deny "branch mutation"
+            ;;
+        esac
+      done
+      ;;
+    config)
+      for arg in "${args[@]:$((index + 1))}"; do
+        case "$arg" in
+          --add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|--edit|-e)
+            deny "config mutation"
+            ;;
+        esac
+      done
+      ;;
+    tag)
+      for arg in "${args[@]:$((index + 1))}"; do
+        case "$arg" in
+          -d|--delete|-a|-s|-u|-f|--annotate|--sign|--local-user=*|--force)
+            deny "tag mutation"
+            ;;
+        esac
+      done
+      ;;
+    worktree)
+      case "${args[$((index + 1))]:-}" in
+        ""|list) ;;
+        *) deny "worktree mutation" ;;
+      esac
+      ;;
+  esac
+fi
+
+exec "$REAL_GIT" "$@"

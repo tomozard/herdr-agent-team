@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""hteam-open-project — List projects or open a project's Manager (PM) pane in Herdr App."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hteam_core as core  # noqa: E402
+
+
+def build_pm_brief(
+    project: dict[str, str],
+    controller: str,
+    cfg: dict,
+    active_mode: str,
+    transport: str = "app",
+    vault_path: str = "",
+    activity_log: str = "",
+) -> str:
+    ht_bin = str(core.ROOT_DIR / "bin" / "ht")
+    spawn_bin = str(core.ROOT_DIR / "bin" / "hteam-spawn")
+    decide_bin = str(core.ROOT_DIR / "bin" / "hteam-decide")
+    dm = cfg.get("decision_model") or {}
+    dm_desc = f"{dm.get('provider', 'none')}" + (f"/{dm.get('model')}" if dm.get("model") else "")
+    controller_var = "$HERDR_PANE_ID" if transport == "tui" else "$HC_TERMINAL_ID"
+    if not vault_path or not activity_log:
+        vault_path, activity_log = core.resolve_vault_paths(cfg)
+    vault_entries = core.describe_vault_layout(vault_path, max_entries=25)
+    vault_layout_txt = (
+        "\n   " + "\n   ".join(f"- `{item}`" for item in vault_entries)
+        if vault_entries
+        else "\n   - (vault directory not initialized or empty)"
+    )
+    ack_cmd = (
+        f"herdr pane send-text {controller} \"[ACK] manager ready for {project['slug']}\" && herdr pane send-keys {controller} enter"
+        if transport == "tui"
+        else f"hc send {controller} \"[ACK] manager ready for {project['slug']}\""
+    )
+    auto_note = (
+        f"\n   - **In `auto` mode (`{dm_desc}`):** Before delegating a task, run `{decide_bin} --task \"<human request>\"` "
+        f"to classify it into `explore`, `quick`, `fix`, or `implement` (or pass `--mode auto` directly to `hteam-spawn`). "
+        f"If `explore`, check status yourself without opening `coder`."
+        if active_mode == "auto"
+        else ""
+    )
+    return (
+        f"# Project Manager Brief: {project['slug']}\n\n"
+        f"[TASK] from: orchestrator ({controller}) -> to: pm-{project['slug']}\n"
+        f"- Project: {project['name']} (slug: {project['slug']})\n"
+        f"- Path: {project['path']}\n"
+        f"- Status: {project['status']}\n"
+        f"- Transport: {transport}\n"
+        f"- Active Project Mode: `{active_mode}`\n"
+        f"- Vault root (`HERDR_TEAM_VAULT_PATH`): `{vault_path}`\n"
+        f"- Vault activity log (`HERDR_VAULT_LOG`, Documenter writes only): `{activity_log}`\n"
+        f"- Known Vault structure:{vault_layout_txt}\n\n"
+        f"## PM Capabilities & Project Modes\n"
+        f"1. **Check Git / UAT / PR / MR directly yourself:** You are authorized to run read-only `git status`, `git diff`, `git log`, `git show`, `git branch`, `git merge-base`, `git rev-list`, `git fetch origin`, `gh pr list|view|checks`, and `glab mr list|view` to verify whether work is merged to `uat` or `dev` — do NOT spawn a Coder or ask the Human repeatedly for merge status you can check directly.\n"
+        f"2. **Read & Search the Vault directly yourself (read-only):** You know where the Vault lives (`{vault_path}`) and its activity log (`{activity_log}`). You can read notes directly or search with:\n"
+        f"   - `{ht_bin} vault list` — view folders and files inside the Vault\n"
+        f"   - `{ht_bin} vault search \"<keyword>\"` — search notes, headings, frontmatter, and `log.md`\n"
+        f"   - Or read specific files directly (e.g. `{activity_log}`, `index.md`, or `{project['slug']}` notes). For deep multi-file investigation, you may also spawn `investigator` with `--knowledge-source vault --vault-read-scope <vault-subpath>`.\n"
+        f"3. **Save / Write to Vault (`documenter` only):** PM never edits files directly. To save notes or update `{activity_log}`, spawn `documenter`:\n"
+        f"   {spawn_bin} documenter <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode} --knowledge-source vault --vault-write-scope <vault-note-or-log.md>\n"
+        f"4. **Active mode (`{active_mode}`):** Follow this mode by default, and switch anytime if the Human asks:\n"
+        f"   - `explore`: read-only (`investigator`, `researcher`, `sa`) — NO `coder`\n"
+        f"   - `quick`: direct small tweak (`coder`, `refactor`, `documenter`) — NO reviewer or tester\n"
+        f"   - `fix`: bugfix + independent diff review (`coder`, `refactor`, `reviewer`, `investigator`, `documenter`) — NO full test loop\n"
+        f"   - `implement`: full feature loop (`sa`, `researcher`, `investigator`, `coder`, `refactor`, `reviewer`, `tester`, `documenter`)\n"
+        f"   - `auto`: classify each request via `hteam-decide` (`{dm_desc}` -> `explore`/`quick`/`fix`/`implement`){auto_note}\n"
+        f"5. **Spawn subordinate in child terminal:**\n"
+        f"   {spawn_bin} <role> <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode}\n"
+        f"6. Reply `[ACK]` to Orchestrator ({controller}) when ready (`{ack_cmd}`), then interact directly with the Human in Thai.\n"
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="hteam-open-project")
+    parser.add_argument("slug", nargs="?", help="Project slug to open")
+    parser.add_argument("--list", action="store_true", help="List registered projects")
+    parser.add_argument(
+        "--controller",
+        default=os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID", ""),
+        help="Orchestrator controller terminal/pane id",
+    )
+    parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    parser.add_argument("--runtime", default=os.environ.get("HERDR_MANAGER_RUNTIME", ""), help="Manager runtime override")
+    parser.add_argument("--model", default=os.environ.get("HERDR_MANAGER_MODEL", ""), help="Manager model override")
+    parser.add_argument("--mode", default="", help="Project workflow mode (explore|quick|fix|implement|auto)")
+    parser.add_argument("--registry", help="Path to workspace-registry.yaml")
+    parser.add_argument("--vault-path", default="", help="Vault root directory override")
+    parser.add_argument("--activity-log", default="", help="OKF activity log path override")
+    parser.add_argument("--dry-run", action="store_true", help="Print JSON payload without launching Herdr")
+    args = parser.parse_args()
+
+    cfg = core.load_config()
+    registry_path = core.resolve_registry_path(cfg, args.registry or "")
+    projects = core.parse_workspace_registry(registry_path)
+
+    if args.list:
+        for p in projects:
+            print(f"{p['slug']}\t{p['status']}\t{p['path']}")
+        return 0
+
+    if not args.slug:
+        parser.error("slug is required unless --list is passed")
+
+    project = next((p for p in projects if p["slug"] == args.slug), None)
+    if not project:
+        print(f"hteam-open-project: unknown project slug '{args.slug}'", file=sys.stderr)
+        return 2
+    if not project.get("path"):
+        print(f"hteam-open-project: project '{args.slug}' has no path", file=sys.stderr)
+        return 2
+
+    try:
+        pm_rt, pm_model = core.resolve_role_selection("pm", cfg, args.runtime, args.model, fallback_missing=True)
+        active_mode = core.normalize_workflow_mode(
+            args.mode, default=cfg.get("default_workflow_mode", "fix"), allow_auto=True
+        )
+    except ValueError as exc:
+        print(f"hteam-open-project: {exc}", file=sys.stderr)
+        return 2
+
+    transport = core.resolve_transport(args.transport, cfg)
+    vault_path, activity_log = core.resolve_vault_paths(cfg, args.vault_path, args.activity_log)
+    controller = args.controller or "none"
+    role_prompt = core.load_role_prompt("pm")
+    brief = build_pm_brief(
+        project,
+        controller,
+        cfg,
+        active_mode,
+        transport=transport,
+        vault_path=vault_path,
+        activity_log=activity_log,
+    )
+    label = f"pm-{project['slug']}"
+    agent_argv, extra_env = core.build_agent_argv(
+        role="pm",
+        runtime=pm_rt,
+        model=pm_model,
+        label=label,
+        cwd=project["path"],
+        role_prompt=role_prompt,
+        initial_prompt=brief,
+    )
+    extra_env.update(
+        {
+            "HT_CONFIG": str(core.resolve_config_path()),
+            "HT_STATE_DIR": str(core.sessions_file().parent),
+            "HERDR_TEAM_TRANSPORT": transport,
+            "HERDR_WORKSPACE_REGISTRY": str(registry_path),
+            "HERDR_TEAM_VAULT_PATH": vault_path,
+            "HERDR_VAULT_LOG": activity_log,
+            "HERDR_PROJECT": project["slug"],
+            "HERDR_PROJECT_MODE": active_mode,
+        }
+    )
+    full_argv = core.wrap_guarded_env("pm", "read_only", extra_env, agent_argv, auto_close_tab=True)
+
+    space_name = project["slug"]
+    tab_name = f"manager-{project['slug']}"
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "transport": transport,
+                    "space": space_name,
+                    "tab": tab_name,
+                    "project": project,
+                    "vault_path": vault_path,
+                    "activity_log": activity_log,
+                    "mode": active_mode,
+                    "runtime": pm_rt,
+                    "model": pm_model,
+                    "argv": full_argv,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if transport == "tui":
+        herdr = core.herdr_tui_bin()
+        ws_id, tab_id, pane_id = core.tui_open_tab_or_workspace(
+            space_name, tab_name, project["path"], full_argv, focus=True, herdr=herdr
+        )
+        core.record_tracked_space(ws_id, space_name, "project", transport="tui")
+        print(
+            json.dumps(
+                {
+                    "transport": "tui",
+                    "space": space_name,
+                    "workspace_id": ws_id,
+                    "tab": tab_name,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "terminal": pane_id,
+                    "mode": active_mode,
+                    "runtime": pm_rt,
+                    "model": pm_model,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    app = core.herdr_app_bin()
+    hc = core.hc_bin()
+    spaces = core.run_json_cmd([app, "ls"]).get("spaces") or []
+    space_id = next((s["id"] for s in spaces if s.get("name") == space_name), "")
+    argv_json = json.dumps(full_argv)
+
+    if space_id:
+        res = core.run_json_cmd(
+            [app, "do", "tab.new", "--space", space_id, "--name", tab_name, "--folder", project["path"], "--argv", argv_json]
+        )
+    else:
+        res = core.run_json_cmd(
+            [app, "do", "space.new", "--name", space_name, "--folder", project["path"], "--tab", tab_name, "--argv", argv_json]
+        )
+
+    core.record_tracked_space(res.get("space") or space_id, space_name, "project", transport="app")
+    terminal = res.get("terminal", "")
+    if terminal:
+        try:
+            core.run_json_cmd([hc, "label", terminal, "role=pm", f"project={project['slug']}"])
+        except Exception:
+            pass
+
+    print(
+        json.dumps(
+            {
+                "transport": "app",
+                "space": space_name,
+                "tab": tab_name,
+                "terminal": terminal,
+                "mode": active_mode,
+                "runtime": pm_rt,
+                "model": pm_model,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

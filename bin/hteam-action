@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Entrypoint for Herdr TUI [[actions]] commands.
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ACTION="${1:-start}"
+shift || true
+
+export HERDR_TEAM_TRANSPORT="tui"
+HERDR_CMD="${HERDR_BIN_PATH:-herdr}"
+PLUGIN_ID="${HERDR_PLUGIN_ID:-herdr.agent-team}"
+
+case "$ACTION" in
+  start)
+    exec "$HERDR_CMD" plugin pane open \
+      --plugin "$PLUGIN_ID" \
+      --entrypoint orchestrator \
+      --placement tab \
+      --focus
+    ;;
+  configure|config)
+    exec "$HERDR_CMD" plugin pane open \
+      --plugin "$PLUGIN_ID" \
+      --entrypoint configure \
+      --placement overlay \
+      --focus
+    ;;
+  stop)
+    exec "$BIN_DIR/ht" stop --transport tui "$@"
+    ;;
+  *)
+    echo "hteam-action: unknown action '$ACTION' (expected start|configure|stop)" >&2
+    exit 2
+    ;;
+esac

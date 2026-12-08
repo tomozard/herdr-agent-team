@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "space_name": "Herdr Team",
+  "transport": "auto",
+  "workspace_root": "~/Workspaces",
+  "registry_path": "",
+  "default_workflow_mode": "fix",
+  "vault_path": "",
+  "activity_log": "",
+  "decision_model": {
+    "provider": "none",
+    "model": "",
+    "endpoint": "",
+    "api_key_env": "",
+    "api_key": "",
+    "confidence_threshold": 0.65,
+    "fallback_mode": "fix"
+  },
+  "blocked_providers": [
+    "antigravity"
+  ],
+  "blocked_models": [
+    "claude-opus-*"
+  ],
+  "roles": {
+    "orchestrator": {
+      "runtime": "ask",
+      "model": "",
+      "locked": false
+    },
+    "pm": {
+      "runtime": "ask",
+      "model": "",
+      "locked": false
+    },
+    "coder": {
+      "runtime": "pi",
+      "model": "",
+      "locked": false
+    },
+    "reviewer": {
+      "runtime": "claude",
+      "model": "",
+      "locked": false
+    },
+    "tester": {
+      "runtime": "pi",
+      "model": "",
+      "locked": false
+    },
+    "refactor": {
+      "runtime": "pi",
+      "model": "kiro/claude-haiku-5-5",
+      "locked": false
+    },
+    "researcher": {
+      "runtime": "agy",
+      "model": "gemini-4-hydrogen-medium",
+      "locked": false
+    },
+    "investigator": {
+      "runtime": "claude",
+      "model": "sonnet",
+      "locked": false
+    },
+    "documenter": {
+      "runtime": "pi",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "locked": false
+    },
+    "sa": {
+      "runtime": "claude",
+      "model": "opus",
+      "locked": false
+    }
+  }
+}

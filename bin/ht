@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+"""ht — Herdr Agent Team launcher for Herdr TUI and Herdr Desktop App."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hteam_core as core  # noqa: E402
+
+
+def cmd_check(cfg: dict, requested_transport: str = "") -> int:
+    app = core.herdr_app_bin()
+    hc = core.hc_bin()
+    tui = core.herdr_tui_bin()
+    tui_srv = subprocess.run([tui, "status", "server"], capture_output=True, text=True) if os.path.exists(tui) else None
+    tui_state = "not found"
+    if os.path.exists(tui):
+        out = (tui_srv.stdout + tui_srv.stderr).strip() if tui_srv else ""
+        tui_state = "running" if "status: running" in out else "installed (server not running)"
+    active_transport = core.resolve_transport(requested_transport, cfg)
+
+    ws_root = core.resolve_workspace_root(cfg)
+    reg_path = core.resolve_registry_path(cfg, workspace_override=ws_root)
+    vault_path, activity_log = core.resolve_vault_paths(cfg, workspace_override=ws_root)
+    projects = core.parse_workspace_registry(reg_path)
+    print("Herdr Agent Team — Health Check")
+    print(f"  transport:      {active_transport} (configured: {cfg.get('transport', 'auto')})")
+    print(f"  config:         {core.resolve_config_path()}")
+    print(f"  state:          {core.sessions_file().parent}")
+    print(f"  workspace_root: {ws_root} ({'ok' if os.path.isdir(ws_root) else 'missing'})")
+    print(f"  registry:       {reg_path} ({'ok' if reg_path.is_file() else 'missing'}, {len(projects)} projects)")
+    print(f"  vault:          {vault_path} ({'ok' if os.path.isdir(vault_path) else 'missing'})")
+    print(f"  activity_log:   {activity_log} ({'ok' if os.path.isfile(activity_log) else 'missing'})")
+    print(f"  herdr-app:      {app} ({'ok' if os.path.exists(app) else 'missing'})")
+    print(f"  herdr-core:     {hc} ({'ok' if os.path.exists(hc) else 'missing'})")
+    print(f"  herdr-tui:      {tui} ({tui_state})")
+    print("  runtimes:")
+    for rt, path in core.probe_runtimes().items():
+        models = [m for m in core.discover_models(rt, cfg) if not core.is_model_blocked(m, cfg)]
+        preview = ", ".join(models[:4]) + ("..." if len(models) > 4 else "")
+        state = f"ready ({path})" if path else "not found"
+        print(f"    - {rt:<9} {state}" + (f" | models: {preview}" if preview else ""))
+    print(f"  blocked_providers: {cfg.get('blocked_providers') or []}")
+    print(f"  blocked_models:    {cfg.get('blocked_models') or []}")
+    print(f"  default_mode:      {cfg.get('default_workflow_mode', 'fix')}")
+    dm = cfg.get("decision_model") or {}
+    dm_prov = dm.get("provider") or "none"
+    if dm_prov != "none":
+        dm_key = "key ok" if core.resolve_decision_api_key(dm, dm_prov) else "key missing"
+        print(f"  decision_model:    {dm_prov} / {dm.get('model') or '(default)'} ({dm_key})")
+    else:
+        print("  decision_model:    none (configure via `ht config` -> d)")
+    return 0
+
+
+def _is_back(raw: str) -> bool:
+    return raw.strip().lower() in ("b", "back")
+
+
+def _edit_role_interactive(cfg: dict, role: str) -> bool:
+    allow_ask = role in ("orchestrator", "pm")
+    picked = core.interactive_pick_runtime(
+        f"Configure {role}",
+        cfg["roles"][role].get("runtime", "ask"),
+        allow_ask=allow_ask,
+        cfg=cfg,
+        default_model=cfg["roles"][role].get("model", ""),
+        allow_back=True,
+    )
+    if picked is None:
+        return False
+    rt, model = picked
+    cfg["roles"][role].update({"runtime": rt, "model": model})
+    return True
+
+
+def _edit_locks_interactive(cfg: dict) -> None:
+    while True:
+        print("\n--- Model & Role Locks ---")
+        print(f"  Blocked providers: {cfg.get('blocked_providers') or []}")
+        print(f"  Blocked models:    {cfg.get('blocked_models') or []}")
+        print("  [1] Block a provider       [2] Unblock a provider")
+        print("  [3] Block a model/pattern  [4] Unblock a model/pattern")
+        print("  [5] Toggle role lock       [b/Enter] Back")
+        choice = input("Choice: ").strip().lower()
+        if not choice or _is_back(choice):
+            return
+        if choice == "1":
+            val = input("Provider to block (or b=back): ").strip()
+            if val and not _is_back(val):
+                bp = list(cfg.get("blocked_providers") or [])
+                if val not in bp:
+                    bp.append(val)
+                cfg["blocked_providers"] = bp
+        elif choice == "2":
+            val = input("Provider to unblock (or b=back): ").strip()
+            if val and not _is_back(val):
+                cfg["blocked_providers"] = [p for p in (cfg.get("blocked_providers") or []) if p != val]
+        elif choice == "3":
+            val = input("Model or glob to block (e.g. claude-opus-*, or b=back): ").strip()
+            if val and not _is_back(val):
+                bm = list(cfg.get("blocked_models") or [])
+                if val not in bm:
+                    bm.append(val)
+                cfg["blocked_models"] = bm
+        elif choice == "4":
+            val = input("Model or glob to unblock (or b=back): ").strip()
+            if val and not _is_back(val):
+                cfg["blocked_models"] = [m for m in (cfg.get("blocked_models") or []) if m != val]
+        elif choice == "5":
+            role = input("Role name to lock/unlock (or b=back): ").strip()
+            if role and not _is_back(role) and role in (cfg.get("roles") or {}):
+                cur = bool(cfg["roles"][role].get("locked", False))
+                cfg["roles"][role]["locked"] = not cur
+                print(f"  {role} locked = {not cur}")
+        else:
+            print("Invalid choice.")
+
+
+def _edit_decision_model_interactive(cfg: dict) -> None:
+    dm = cfg.setdefault("decision_model", {})
+    cur_prov = str(dm.get("provider") or "none")
+    providers = list(core.DECISION_PROVIDERS.keys())
+
+    while True:
+        print("\n=== Configure Decision Model (for `auto` mode) ===")
+        print(f"  [0] none     (disabled — fallback to `{dm.get('fallback_mode', 'fix')}`)")
+        for idx, prov in enumerate(providers, start=1):
+            spec = core.DECISION_PROVIDERS[prov]
+            mark = " (current)" if prov == cur_prov else ""
+            print(f"  [{idx}] {prov:<9} {spec['label']} (default: {spec['default_model']}){mark}")
+        print("  [b] Back")
+
+        raw = core.safe_input(f"Select decision provider [{cur_prov}, b=back]: ").lower()
+        if _is_back(raw):
+            return
+        if not raw:
+            chosen = cur_prov
+        elif raw == "0" or raw == "none":
+            dm["provider"] = "none"
+            print("  Decision model disabled.")
+            return
+        elif raw.isdigit() and 1 <= int(raw) <= len(providers):
+            chosen = providers[int(raw) - 1]
+        elif raw in providers:
+            chosen = raw
+        else:
+            print("Invalid provider choice.")
+            continue
+
+        if chosen == "none":
+            return
+
+        spec = core.DECISION_PROVIDERS[chosen]
+        catalog = core.discover_opencode_zen_models(cfg, provider=chosen) if chosen in ("opencode", "opencode-go") else list(spec["models"])
+
+        cur_model = str(dm.get("model") or spec["default_model"]) if chosen == cur_prov else spec["default_model"]
+        shown = list(catalog)
+        model = None
+        while True:
+            print(f"\nModels for {chosen} ({len(shown)}):")
+            for idx, m in enumerate(shown, start=1):
+                mark = " (default)" if m == cur_model else ""
+                print(f"  [{idx}] {m}{mark}")
+            print("  [b] Back to providers")
+            m_raw = core.safe_input(f"Select model number, /filter, ID, or b=back [{cur_model}]: ")
+            if _is_back(m_raw):
+                break
+            if not m_raw:
+                model = cur_model
+                break
+            if m_raw.startswith("/"):
+                kw = m_raw[1:].strip().lower()
+                shown = [m for m in catalog if kw in m.lower()] if kw else list(catalog)
+                continue
+            if m_raw.isdigit() and 1 <= int(m_raw) <= len(shown):
+                model = shown[int(m_raw) - 1]
+                break
+            model = m_raw
+            break
+        if model is None:
+            continue
+
+        env_hint = "/".join(spec["env_vars"])
+        existing_key = core.resolve_decision_api_key(dm, chosen)
+        key_status = "detected" if existing_key else "not set"
+        print(f"\nAPI key ({env_hint}) status: {key_status}  (enter `b` at any prompt to cancel)")
+        custom_env = core.safe_input(f"Custom env var name (Enter = {spec['env_vars'][0]}, b=back): ")
+        if _is_back(custom_env):
+            continue
+        inline_key = core.safe_input("Or paste API key directly (Enter = keep current, b=back): ")
+        if _is_back(inline_key):
+            continue
+        endpoint = core.safe_input(f"Endpoint URL (Enter = {spec['endpoint']}, b=back): ")
+        if _is_back(endpoint):
+            continue
+        fb = core.safe_input(f"Fallback mode if API fails (explore/quick/fix/implement, b=back) [{dm.get('fallback_mode', 'fix')}]: ")
+        if _is_back(fb):
+            continue
+
+        dm["provider"] = chosen
+        dm["model"] = model
+        if endpoint:
+            dm["endpoint"] = endpoint
+        elif chosen != cur_prov:
+            dm["endpoint"] = ""
+        if custom_env:
+            dm["api_key_env"] = custom_env
+        if inline_key:
+            dm["api_key"] = inline_key
+        if fb:
+            try:
+                dm["fallback_mode"] = core.normalize_workflow_mode(fb, allow_auto=False)
+            except ValueError as exc:
+                print(f"  {exc}")
+        return
+
+
+def _edit_vault_interactive(cfg: dict) -> None:
+    cur_vault, cur_log = core.resolve_vault_paths(cfg)
+    print("\n=== Vault & Activity Log ===")
+    print(f"  Current vault_path:   {cur_vault} ({'ok' if os.path.isdir(cur_vault) else 'missing'})")
+    print(f"  Current activity_log: {cur_log} ({'ok' if os.path.isfile(cur_log) else 'missing'})")
+    new_vault = input(f"Vault directory (Enter = keep {cfg.get('vault_path') or '<workspace_root>/vault'}, b=back): ").strip()
+    if _is_back(new_vault):
+        return
+    new_log = input("Custom activity log path (Enter = <vault>/log.md, b=back): ").strip()
+    if _is_back(new_log):
+        return
+    if new_vault:
+        cfg["vault_path"] = new_vault
+    if new_log:
+        cfg["activity_log"] = new_log
+    vault_path, activity_log = core.resolve_vault_paths(cfg)
+    if not os.path.isdir(vault_path) or not os.path.isfile(activity_log):
+        ans = input(f"Initialize missing vault / log.md at {vault_path}? [Y/n, b=back]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            res = core.init_vault(vault_path, activity_log)
+            print(f"  Initialized vault: {res['vault_path']} (log: {res['created_log']})")
+
+
+def _edit_workspace_interactive(cfg: dict) -> None:
+    cur_ws = core.resolve_workspace_root(cfg)
+    cur_reg = core.resolve_registry_path(cfg)
+    print("\n=== Workspaces & Registry ===")
+    print(f"  Current workspace_root: {cur_ws} ({'ok' if os.path.isdir(cur_ws) else 'missing'})")
+    print(f"  Current registry_path:  {cur_reg} ({'ok' if cur_reg.is_file() else 'missing'})")
+    new_ws = input(f"Workspaces root directory (Enter = keep {cfg.get('workspace_root', '~/Workspaces')}, b=back): ").strip()
+    if _is_back(new_ws):
+        return
+    new_reg = input("Custom registry YAML path (Enter = <workspace_root>/.agents/workspace-registry.yaml, b=back): ").strip()
+    if _is_back(new_reg):
+        return
+    if new_ws:
+        cfg["workspace_root"] = new_ws
+    if new_reg:
+        cfg["registry_path"] = new_reg
+    elif new_ws and not cfg.get("registry_path"):
+        cfg["registry_path"] = ""
+
+
+def _scan_and_register_repos(
+    registry_path: Path,
+    scan_root: str,
+    interactive: bool = True,
+    auto_all: bool = False,
+) -> list[dict[str, str]]:
+    existing = core.parse_workspace_registry(registry_path)
+    existing_paths = {os.path.abspath(p["path"]) for p in existing if p.get("path")}
+    candidates = core.discover_git_repos(scan_root)
+    if not candidates:
+        print(f"No git repositories found under {scan_root}")
+        return []
+    registered: list[dict[str, str]] = []
+    if auto_all:
+        for repo in candidates:
+            if os.path.abspath(repo["path"]) not in existing_paths:
+                registered.append(core.register_project(registry_path, repo["name"], repo["path"], workspace_root=scan_root))
+        return registered
+    if not interactive:
+        return candidates
+    print(f"\nGit repositories under {scan_root} ({len(candidates)}):")
+    for idx, repo in enumerate(candidates, start=1):
+        mark = " [registered]" if os.path.abspath(repo["path"]) in existing_paths else ""
+        print(f"  [{idx}] {repo['name']} ({repo['path']}){mark}")
+    raw = input("Register which? (numbers e.g. 1,2 | all | Enter to skip): ").strip().lower()
+    if not raw:
+        return []
+    picks = list(range(len(candidates))) if raw == "all" else [int(tok) - 1 for tok in raw.split(",") if tok.strip().isdigit() and 1 <= int(tok.strip()) <= len(candidates)]
+    for i in picks:
+        repo = candidates[i]
+        registered.append(core.register_project(registry_path, repo["name"], repo["path"], workspace_root=scan_root))
+    return registered
+
+
+def _edit_projects_interactive(cfg: dict) -> None:
+    ws_root = core.resolve_workspace_root(cfg)
+    registry_path = core.resolve_registry_path(cfg, workspace_override=ws_root)
+    while True:
+        projects = core.parse_workspace_registry(registry_path)
+        print(f"\nRegistered projects in {registry_path} ({len(projects)}):")
+        for idx, p in enumerate(projects, start=1):
+            print(f"  [{idx}] {p['name']} (slug: {p['slug']}) -> {p['path']}")
+        print("  [a] Add/register project path")
+        print(f"  [s] Scan git repos under {ws_root}")
+        print("  [d] Remove a registered project")
+        print("  [b/Enter] Back")
+        raw = input("Choice (a/s/d, or b/Enter to go back): ").strip().lower()
+        if not raw or _is_back(raw):
+            break
+        if raw == "a":
+            path = input("Project folder path (or b=back): ").strip()
+            if not path or _is_back(path):
+                continue
+            default_name = Path(os.path.abspath(os.path.expanduser(path))).name
+            name = input(f"Project name [{default_name}] (or b=back): ").strip() or default_name
+            if _is_back(name):
+                continue
+            desc = input("Description (optional, b=back): ").strip()
+            if _is_back(desc):
+                continue
+            try:
+                added = core.register_project(registry_path, name, path, description=desc, workspace_root=ws_root)
+                print(f"  Registered {added['name']} (slug: {added['slug']})")
+            except ValueError as exc:
+                print(f"  {exc}")
+        elif raw == "s":
+            added = _scan_and_register_repos(registry_path, ws_root, interactive=True, auto_all=False)
+            print(f"  Registered {len(added)} project(s).")
+        elif raw == "d":
+            target = input("Number, slug, or name to remove: ").strip()
+            if not target:
+                continue
+            if target.isdigit() and 1 <= int(target) <= len(projects):
+                target = projects[int(target) - 1]["key"]
+            removed = core.unregister_project(registry_path, target)
+            print(f"  Removed: {removed['name']}" if removed else f"  Not found: {target}")
+
+
+def cmd_config(args: argparse.Namespace, cfg: dict) -> int:
+    if args.show:
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        return 0
+    if args.reset:
+        cfg["roles"]["orchestrator"].update({"runtime": "ask", "model": "", "locked": False})
+        cfg["roles"]["pm"].update({"runtime": "ask", "model": "", "locked": False})
+        core.save_config(cfg)
+        print("Reset orchestrator and pm to 'ask'.")
+        return 0
+    roles = list((cfg.get("roles") or {}).keys())
+    while True:
+        try:
+            print("\nCurrent role runtimes:")
+            for idx, role in enumerate(roles, start=1):
+                rc = cfg["roles"][role]
+                lock_tag = " [LOCKED]" if rc.get("locked") else ""
+                model_txt = rc.get("model") or "(CLI default)"
+                print(f"  [{idx}] {role:<13} {rc.get('runtime', 'ask'):<9} {model_txt}{lock_tag}")
+            dm = cfg.get("decision_model") or {}
+            dm_desc = f"{dm.get('provider', 'none')}" + (f" ({dm.get('model')})" if dm.get("model") else "")
+            ws_root = core.resolve_workspace_root(cfg)
+            reg_path = core.resolve_registry_path(cfg, workspace_override=ws_root)
+            reg_count = len(core.parse_workspace_registry(reg_path))
+            vault_path, _ = core.resolve_vault_paths(cfg, workspace_override=ws_root)
+            print(f"  [q] Quick setup (Orchestrator + PM)")
+            print(f"  [d] Decision model (for auto): {dm_desc}")
+            print(f"  [l] Locks & blocked models ({len(cfg.get('blocked_models') or [])} models, {len(cfg.get('blocked_providers') or [])} providers)")
+            print(f"  [m] Default project mode: {cfg.get('default_workflow_mode', 'fix')}")
+            print(f"  [w] Workspaces & Registry ({ws_root})")
+            print(f"  [p] Projects ({reg_count} registered)")
+            print(f"  [v] Vault & Activity Log ({vault_path})")
+            print(f"  [r] Reset Orchestrator + PM to 'ask'")
+            print("  [s/Enter] Save & exit    [x] Exit without saving")
+            raw = core.safe_input("\nChoice (number, q/d/l/m/w/p/v/r, s/Enter=save, x=exit): ").lower()
+            if not raw or raw in ("s", "save"):
+                break
+            if raw in ("x", "exit", "cancel"):
+                print("Exited without saving.")
+                return 0
+            if raw == "q":
+                if _edit_role_interactive(cfg, "orchestrator"):
+                    _edit_role_interactive(cfg, "pm")
+                continue
+            if raw == "d":
+                _edit_decision_model_interactive(cfg)
+                continue
+            if raw == "l":
+                _edit_locks_interactive(cfg)
+                continue
+            if raw == "w":
+                _edit_workspace_interactive(cfg)
+                continue
+            if raw == "p":
+                _edit_projects_interactive(cfg)
+                continue
+            if raw == "v":
+                _edit_vault_interactive(cfg)
+                continue
+            if raw == "r":
+                cfg["roles"]["orchestrator"].update({"runtime": "ask", "model": "", "locked": False})
+                cfg["roles"]["pm"].update({"runtime": "ask", "model": "", "locked": False})
+                print("  Reset orchestrator and pm to 'ask'.")
+                continue
+            if raw == "m":
+                cur_mode = cfg.get("default_workflow_mode", "fix")
+                print("\nProject Modes:")
+                print("  [1] auto      (decision model picks explore/quick/fix/implement per task)")
+                print("  [2] explore   (read-only: inspect/check status, NO file edits)")
+                print("  [3] quick     (direct small tweak via coder, NO reviewer/tester)")
+                print("  [4] fix       (bugfix + reviewer check diff, NO full test loop)")
+                print("  [5] implement (full loop: sa + coder + reviewer + tester)")
+                print("  [b] Back")
+                sel = input(f"Select default mode [{cur_mode}, b=back]: ").strip().lower()
+                if _is_back(sel) or not sel:
+                    continue
+                if sel.isdigit() and 1 <= int(sel) <= len(core.PROJECT_MODES):
+                    cfg["default_workflow_mode"] = core.PROJECT_MODES[int(sel) - 1]
+                else:
+                    try:
+                        cfg["default_workflow_mode"] = core.normalize_workflow_mode(sel, allow_auto=True)
+                    except ValueError as exc:
+                        print(f"  {exc}")
+                        continue
+                if cfg["default_workflow_mode"] == "auto" and (cfg.get("decision_model") or {}).get("provider", "none") == "none":
+                    _edit_decision_model_interactive(cfg)
+                continue
+            if raw.isdigit() and 1 <= int(raw) <= len(roles):
+                role = roles[int(raw) - 1]
+            elif raw in roles:
+                role = raw
+            else:
+                print("Invalid choice.")
+                continue
+            _edit_role_interactive(cfg, role)
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled without saving.")
+            return 130
+    core.save_config(cfg)
+    print(f"Saved config to {core.resolve_config_path()}")
+    print("Next time just run: ht  (or `ht -p` to override once)")
+    return 0
+
+
+def cmd_lock(args: argparse.Namespace, cfg: dict) -> int:
+    if args.block_model:
+        blocked = list(cfg.get("blocked_models") or [])
+        for m in args.block_model:
+            if m not in blocked:
+                blocked.append(m)
+        cfg["blocked_models"] = blocked
+    if args.unblock_model:
+        cfg["blocked_models"] = [m for m in (cfg.get("blocked_models") or []) if m not in args.unblock_model]
+    if args.block_provider:
+        bp = list(cfg.get("blocked_providers") or [])
+        for p in args.block_provider:
+            if p not in bp:
+                bp.append(p)
+        cfg["blocked_providers"] = bp
+    if args.lock_role:
+        role, rt = args.lock_role
+        entry = cfg["roles"].setdefault(role, {"runtime": rt, "model": "", "locked": True})
+        entry["runtime"] = rt
+        if args.model is not None:
+            entry["model"] = args.model
+        entry["locked"] = True
+    if args.unlock_role:
+        if args.unlock_role in cfg["roles"]:
+            cfg["roles"][args.unlock_role]["locked"] = False
+    core.save_config(cfg)
+    print(json.dumps(cfg, indent=2, ensure_ascii=False))
+    return 0
+
+
+def build_orchestrator_brief(
+    projects: list[dict[str, str]],
+    mgr_runtime: str,
+    mgr_model: str,
+    cfg: dict,
+    registry_path: Path,
+    transport: str = "app",
+    vault_path: str = "",
+    activity_log: str = "",
+) -> str:
+    open_proj_bin = str(core.ROOT_DIR / "bin" / "hteam-open-project")
+    mgr_desc = mgr_runtime if mgr_runtime != "ask" else "default/configured runtime"
+    proj_lines = "\n".join(
+        f"- {p['name']} (slug: {p['slug']}, path: {p['path']}, status: {p['status']})"
+        + (f" — {p['description']}" if p.get("description") else "")
+        for p in projects
+    ) or "- (no projects found in workspace registry)"
+    controller_var = "$HERDR_PANE_ID" if transport == "tui" else "$HC_TERMINAL_ID"
+    host_label = "Herdr TUI (herdr)" if transport == "tui" else "Herdr App (herdr-core)"
+    if not vault_path or not activity_log:
+        vault_path, activity_log = core.resolve_vault_paths(cfg)
+
+    return (
+        f"You are the global Orchestrator in {host_label}.\n"
+        f"Current settings:\n"
+        f"- Transport: {transport}\n"
+        f"- Manager (PM) runtime for opened projects: {mgr_desc}"
+        + (f" (model: {mgr_model})" if mgr_model else "")
+        + f"\n- Default fallback project mode: {cfg.get('default_workflow_mode', 'fix')}\n"
+        f"- Vault root (shared knowledge store; Orchestrator is read-only and must never scan or write vault directly): {vault_path}\n"
+        f"- Vault activity log (Documenter writes only): {activity_log}\n"
+        f"- Blocked models: {cfg.get('blocked_models') or []}\n"
+        f"- Blocked providers: {cfg.get('blocked_providers') or []}\n\n"
+        f"Registered projects ({len(projects)}) from {registry_path}:\n"
+        f"{proj_lines}\n\n"
+        f"Available project modes (ask the Human which mode when opening a project, unless already specified):\n"
+        f"- auto:      use decision model ({(cfg.get('decision_model') or {}).get('provider', 'none')}) to choose explore/quick/fix/implement per task\n"
+        f"- explore:   read-only inspection / status check (no coder; supports scoped vault reads via investigator)\n"
+        f"- quick:     direct small tweak via coder, no reviewer or tester needed\n"
+        f"- fix:       bugfix + independent reviewer check on diff (no full test loop)\n"
+        f"- implement: full loop team (sa, coder, reviewer, tester, documenter)\n\n"
+        f"Startup step:\n"
+        f"Greet the Human in Thai, list the {len(projects)} registered projects above clearly, and ask which project and mode (explore / quick / fix / implement / auto) to open.\n"
+        f"If no projects are registered yet or the Human asks to register a project, run:\n"
+        f"  {core.ROOT_DIR / 'bin' / 'ht'} projects add <path> --name <name> --registry \"{registry_path}\"  (or `projects scan --all`)\n"
+        f"When the Human picks a project and mode, run ONE command:\n"
+        f"  {open_proj_bin} <slug> --controller \"{controller_var}\" --transport {transport} --registry \"{registry_path}\" --vault-path \"{vault_path}\" --activity-log \"{activity_log}\" --mode <explore|quick|fix|implement|auto>"
+        + (f" --runtime {mgr_runtime}" if mgr_runtime and mgr_runtime != "ask" else "")
+        + (f" --model {mgr_model}" if mgr_model else "")
+        + "\nAfter PM responds [ACK], tell the Human in Thai to continue in the `pm-<slug>` tab.\n"
+        + f"When the Human asks to shutdown/close the team (e.g. `shutdown`, `/shutdown`, `ปิดทีม`), run:\n"
+        + f"  {core.ROOT_DIR / 'bin' / 'hteam-shutdown'} --transport {transport}\n"
+    )
+
+
+def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
+    orch_cfg = cfg["roles"]["orchestrator"]
+    pm_cfg = cfg["roles"]["pm"]
+
+    req_orch_rt = args.runtime or ""
+    req_orch_model = args.model or ""
+    req_mgr_rt = args.manager_runtime or ""
+    req_mgr_model = args.manager_model or ""
+
+    tty_mode = sys.stdin.isatty() and sys.stdout.isatty()
+    first_setup = tty_mode and not req_orch_rt and orch_cfg["runtime"] == "ask"
+    ask_orch = bool(args.pick or first_setup)
+    ask_pm = bool(args.pick or first_setup or (tty_mode and not req_mgr_rt and pm_cfg["runtime"] == "ask"))
+
+    if ask_orch and not orch_cfg.get("locked"):
+        req_orch_rt, picked_model = core.interactive_pick_runtime(
+            "Choose Orchestrator Runtime",
+            orch_cfg["runtime"],
+            allow_ask=False,
+            cfg=cfg,
+            default_model=orch_cfg.get("model", ""),
+        )
+        req_orch_model = req_orch_model or picked_model
+    if ask_pm and not req_mgr_rt and not pm_cfg.get("locked"):
+        req_mgr_rt, picked_pm_model = core.interactive_pick_runtime(
+            "Choose Manager (PM) Pane Runtime",
+            pm_cfg["runtime"],
+            allow_ask=True,
+            cfg=cfg,
+            default_model=pm_cfg.get("model", ""),
+        )
+        req_mgr_model = req_mgr_model or picked_pm_model
+
+    if ask_orch or ask_pm:
+        should_save = bool(args.save)
+        if not should_save and tty_mode:
+            default_yes = first_setup
+            prompt = "Save as default so next `ht` starts immediately? [Y/n]: " if default_yes else "Save as new default? [y/N]: "
+            ans = input(prompt).strip().lower()
+            should_save = (ans in ("", "y", "yes")) if default_yes else (ans in ("y", "yes"))
+        if should_save:
+            if req_orch_rt:
+                orch_cfg["runtime"] = req_orch_rt
+                orch_cfg["model"] = req_orch_model
+            if req_mgr_rt:
+                pm_cfg["runtime"] = req_mgr_rt
+                pm_cfg["model"] = req_mgr_model
+            core.save_config(cfg)
+            print(f"Saved defaults to {core.resolve_config_path()}")
+
+    transport = core.resolve_transport(args.transport or "", cfg)
+    orch_rt, orch_model = core.resolve_role_selection(
+        "orchestrator", cfg, req_orch_rt, req_orch_model, fallback_missing=True
+    )
+    mgr_rt = req_mgr_rt or pm_cfg.get("runtime") or "ask"
+    if mgr_rt != "ask":
+        mgr_rt, mgr_model = core.resolve_role_selection(
+            "pm", cfg, mgr_rt, req_mgr_model, fallback_missing=True
+        )
+    else:
+        mgr_model = req_mgr_model or pm_cfg.get("model") or ""
+        core.validate_model_allowed(mgr_model, cfg)
+
+    ws_root = core.resolve_workspace_root(cfg, getattr(args, "workspace_root", ""))
+    registry_path = core.resolve_registry_path(cfg, args.registry or "", ws_root)
+    projects = core.parse_workspace_registry(registry_path)
+    vault_path, activity_log = core.resolve_vault_paths(
+        cfg,
+        getattr(args, "vault_path", ""),
+        getattr(args, "activity_log", ""),
+        ws_root,
+    )
+    default_cwd = (
+        os.environ.get("HERDR_PLUGIN_CONTEXT_WORKSPACE_CWD")
+        or os.environ.get("HERDR_PLUGIN_CONTEXT_PANE_CWD")
+        or (os.getcwd() if args.inline else ws_root)
+    )
+    cwd = os.path.abspath(os.path.expanduser(args.cwd or default_cwd))
+    space = args.space or cfg.get("space_name") or "Herdr Team"
+
+    role_prompt = core.load_role_prompt("orchestrator")
+    brief = build_orchestrator_brief(
+        projects,
+        mgr_rt,
+        mgr_model,
+        cfg,
+        registry_path,
+        transport=transport,
+        vault_path=vault_path,
+        activity_log=activity_log,
+    )
+    agent_argv, extra_env = core.build_agent_argv(
+        role="orchestrator",
+        runtime=orch_rt,
+        model=orch_model,
+        label="orchestrator",
+        cwd=cwd,
+        role_prompt=role_prompt,
+        initial_prompt=brief,
+    )
+    extra_env.update(
+        {
+            "HERDR_WORKSPACE_ROOT": ws_root,
+            "HERDR_WORKSPACE_REGISTRY": str(registry_path),
+            "HERDR_TEAM_VAULT_PATH": vault_path,
+            "HERDR_VAULT_LOG": activity_log,
+            "HT_CONFIG": str(core.resolve_config_path()),
+            "HT_STATE_DIR": str(core.sessions_file().parent),
+            "HERDR_TEAM_TRANSPORT": transport,
+            "HERDR_MANAGER_RUNTIME": "" if mgr_rt == "ask" else mgr_rt,
+            "HERDR_MANAGER_MODEL": mgr_model,
+        }
+    )
+    full_argv = core.wrap_guarded_env(
+        "orchestrator",
+        "read_only",
+        extra_env,
+        agent_argv,
+        auto_close_tab=not args.inline,
+    )
+
+    if args.dry_run:
+        payload = {
+            "action": "start_orchestrator",
+            "transport": transport,
+            "inline": bool(args.inline),
+            "space": space,
+            "cwd": cwd,
+            "vault_path": vault_path,
+            "activity_log": activity_log,
+            "orchestrator": {"runtime": orch_rt, "model": orch_model},
+            "manager_default": {"runtime": mgr_rt, "model": mgr_model},
+            "projects_found": len(projects),
+            "argv": full_argv,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.inline:
+        os.chdir(cwd)
+        return subprocess.run(full_argv).returncode
+
+    if transport == "tui":
+        herdr = core.herdr_tui_bin()
+        try:
+            ws_id, tab_id, pane_id = core.tui_open_tab_or_workspace(
+                space, "orchestrator", cwd, full_argv, focus=True, herdr=herdr
+            )
+        except Exception as exc:
+            print(f"ht: cannot reach Herdr TUI ({exc}). Start `herdr` first.", file=sys.stderr)
+            return 1
+        core.record_tracked_space(ws_id, space, "control", transport="tui")
+        print(
+            json.dumps(
+                {
+                    "transport": "tui",
+                    "space": space,
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "orchestrator_runtime": orch_rt,
+                    "manager_runtime": mgr_rt,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    app = core.herdr_app_bin()
+    try:
+        spaces = core.run_json_cmd([app, "ls"]).get("spaces") or []
+    except Exception as exc:
+        print(f"ht: cannot reach Herdr.app ({exc}). Open Herdr.app first.", file=sys.stderr)
+        return 1
+
+    space_id = next((s["id"] for s in spaces if s.get("name") == space), "")
+    argv_json = json.dumps(full_argv)
+    if space_id:
+        res = core.run_json_cmd([app, "do", "tab.new", "--space", space_id, "--name", "orchestrator", "--folder", cwd, "--argv", argv_json])
+    else:
+        res = core.run_json_cmd([app, "do", "space.new", "--name", space, "--folder", cwd, "--tab", "orchestrator", "--argv", argv_json])
+
+    core.record_tracked_space(res.get("space") or space_id, space, "control", transport="app")
+    print(json.dumps({"transport": "app", "space": space, "orchestrator_runtime": orch_rt, "manager_runtime": mgr_rt, "result": res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    cmd = [str(core.ROOT_DIR / "bin" / "hteam-shutdown")]
+    if getattr(args, "transport", ""):
+        cmd += ["--transport", args.transport]
+    if args.keep_orchestrator:
+        cmd.append("--keep-orchestrator")
+    if args.dry_run:
+        cmd.append("--dry-run")
+    proc = subprocess.run(cmd)
+    return proc.returncode
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    target_dir = Path(os.path.expanduser(args.dir or "~/.local/bin"))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    src = Path(__file__).resolve()
+    names = [args.name] if args.name else ["ht"]
+    for name in names:
+        dst = target_dir / name
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        dst.symlink_to(src)
+        print(f"Linked {dst} -> {src}")
+    return 0
+
+
+def cmd_vault(args: argparse.Namespace, cfg: dict) -> int:
+    vault_arg = getattr(args, "vault_path", "")
+    log_arg = getattr(args, "activity_log", "")
+    vault_path, activity_log = core.resolve_vault_paths(cfg, vault_arg, log_arg)
+    action = getattr(args, "vault_action", "status") or "status"
+    if action == "init":
+        if vault_arg:
+            cfg["vault_path"] = vault_arg
+        if log_arg:
+            cfg["activity_log"] = log_arg
+        if vault_arg or log_arg:
+            core.save_config(cfg)
+        res = core.init_vault(vault_path, activity_log)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if action == "list":
+        entries = core.describe_vault_layout(vault_path, max_entries=getattr(args, "limit", 50))
+        if getattr(args, "json", False):
+            print(json.dumps({"vault_path": vault_path, "entries": entries}, indent=2, ensure_ascii=False))
+        else:
+            for item in entries:
+                print(item)
+        return 0
+    if action == "search":
+        query = (getattr(args, "query", "") or "").strip()
+        if not query:
+            print("ht: vault search requires a query string", file=sys.stderr)
+            return 2
+        hits = core.search_vault(vault_path, query, max_hits=getattr(args, "limit", 30))
+        if getattr(args, "json", False):
+            print(json.dumps({"vault_path": vault_path, "query": query, "hits": hits}, indent=2, ensure_ascii=False))
+        else:
+            for h in hits:
+                loc = f"{h['file']}:{h['line']}" if h["line"] else h["file"]
+                print(f"{loc}  {h['snippet']}")
+        return 0
+    payload = {
+        "vault_path": vault_path,
+        "vault_exists": os.path.isdir(vault_path),
+        "activity_log": activity_log,
+        "activity_log_exists": os.path.isfile(activity_log),
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_projects(args: argparse.Namespace, cfg: dict) -> int:
+    ws_root = core.resolve_workspace_root(cfg, getattr(args, "root", ""))
+    registry_path = core.resolve_registry_path(cfg, getattr(args, "registry", ""), ws_root)
+    action = getattr(args, "proj_action", "list") or "list"
+    if action == "list":
+        projects = core.parse_workspace_registry(registry_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"registry": str(registry_path), "projects": projects}, indent=2, ensure_ascii=False))
+        else:
+            for p in projects:
+                print(f"{p['slug']}\t{p['status']}\t{p['path']}")
+        return 0
+    if action == "add":
+        entry = core.register_project(
+            registry_path,
+            getattr(args, "name", "") or "",
+            args.path,
+            description=getattr(args, "description", "") or "",
+            status=getattr(args, "status", "active") or "active",
+            workspace_root=ws_root,
+        )
+        print(json.dumps({"registry": str(registry_path), "registered": entry}, indent=2, ensure_ascii=False))
+        return 0
+    if action == "scan":
+        interactive = sys.stdin.isatty() and sys.stdout.isatty() and not getattr(args, "all", False) and not getattr(args, "yes", False)
+        auto_all = bool(getattr(args, "all", False) or getattr(args, "yes", False))
+        results = _scan_and_register_repos(registry_path, ws_root, interactive=interactive, auto_all=auto_all)
+        print(json.dumps({"registry": str(registry_path), "scan_root": ws_root, "projects": results}, indent=2, ensure_ascii=False))
+        return 0
+    if action == "remove":
+        removed = core.unregister_project(registry_path, args.target)
+        if not removed:
+            print(f"ht: project not found in registry: {args.target}", file=sys.stderr)
+            return 2
+        print(json.dumps({"registry": str(registry_path), "removed": removed}, indent=2, ensure_ascii=False))
+        return 0
+    return 2
+
+
+def main() -> int:
+    for io_stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(io_stream, "reconfigure"):
+            try:
+                io_stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+    parser = argparse.ArgumentParser(prog="ht", description="Herdr Agent Team for Herdr TUI + Herdr Desktop App")
+    sub = parser.add_subparsers(dest="command")
+
+    p_start = sub.add_parser("start", help="Start Orchestrator in Herdr App or Herdr TUI (default)")
+    p_start.add_argument("--runtime", help="Orchestrator runtime (agy|pi|claude|opencode|codex)")
+    p_start.add_argument("--model", help="Orchestrator model")
+    p_start.add_argument("--manager-runtime", help="Manager (PM) runtime (agy|pi|claude|opencode|codex|ask)")
+    p_start.add_argument("--manager-model", help="Manager (PM) model")
+    p_start.add_argument("--space", help="Herdr control space / workspace label")
+    p_start.add_argument("--cwd", help="Working directory for Orchestrator")
+    p_start.add_argument("--workspace-root", default="", help="Workspaces root directory")
+    p_start.add_argument("--registry", help="Path to workspace-registry.yaml")
+    p_start.add_argument("--vault-path", default="", help="Vault root directory")
+    p_start.add_argument("--activity-log", default="", help="OKF activity log path (default: <vault>/log.md)")
+    p_start.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    p_start.add_argument("--inline", action="store_true", help="Run Orchestrator inline inside current PTY (for Herdr plugin panes)")
+    p_start.add_argument("-p", "--pick", action="store_true", help="Prompt interactively to pick runtimes")
+    p_start.add_argument("--save", action="store_true", help="Save picked runtimes as defaults")
+    p_start.add_argument("--dry-run", action="store_true", help="Print resolved launch JSON without opening Herdr")
+
+    p_check = sub.add_parser("check", help="Check Herdr App, Herdr TUI, and agent CLIs")
+    p_check.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="Override resolved transport")
+
+    p_stop = sub.add_parser("stop", help="Close all Agent Team panels/spaces/workspaces in Herdr")
+    p_stop.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    p_stop.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
+    p_stop.add_argument("--dry-run", action="store_true", help="Print spaces that would close without closing them")
+
+    p_inst = sub.add_parser("install", help="Create `ht` symlink in ~/.local/bin")
+    p_inst.add_argument("--dir", help="Target bin directory (default: ~/.local/bin)")
+    p_inst.add_argument("--name", help="Custom command name instead of ht")
+
+    p_cfg = sub.add_parser("config", help="Configure default runtimes and workflow mode")
+    p_cfg.add_argument("--show", action="store_true", help="Print current config JSON")
+    p_cfg.add_argument("--reset", action="store_true", help="Reset Orchestrator and PM back to ask")
+
+    p_lock = sub.add_parser("lock", help="Lock/block specific models, providers, or roles")
+    p_lock.add_argument("--block-model", action="append", help="Block model name or glob pattern")
+    p_lock.add_argument("--unblock-model", action="append", help="Unblock model pattern")
+    p_lock.add_argument("--block-provider", action="append", help="Block provider prefix")
+    p_lock.add_argument("--lock-role", nargs=2, metavar=("ROLE", "RUNTIME"), help="Lock ROLE to RUNTIME")
+    p_lock.add_argument("--model", help="Model to lock with --lock-role")
+    p_lock.add_argument("--unlock-role", metavar="ROLE", help="Unlock ROLE")
+
+    p_vault = sub.add_parser("vault", help="Inspect, initialize, list, or search the Knowledge Vault")
+    p_vault.add_argument("vault_action", nargs="?", choices=["status", "init", "list", "search"], default="status", help="status, init, list, or search")
+    p_vault.add_argument("query", nargs="?", default="", help="Search query for `ht vault search <query>`")
+    p_vault.add_argument("--vault-path", default="", help="Vault root directory")
+    p_vault.add_argument("--activity-log", default="", help="OKF activity log path")
+    p_vault.add_argument("--limit", type=int, default=30, help="Max entries/hits for list/search")
+    p_vault.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_proj = sub.add_parser("projects", help="List, register, scan, or remove projects in workspace-registry.yaml")
+    p_proj_sub = p_proj.add_subparsers(dest="proj_action")
+    p_plist = p_proj_sub.add_parser("list", help="List registered projects")
+    p_plist.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
+    p_plist.add_argument("--json", action="store_true", help="Output JSON")
+    p_padd = p_proj_sub.add_parser("add", help="Register a project path")
+    p_padd.add_argument("path", help="Project directory path")
+    p_padd.add_argument("--name", default="", help="Project display name")
+    p_padd.add_argument("--description", default="", help="Project description")
+    p_padd.add_argument("--status", default="active", help="Project status")
+    p_padd.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
+    p_pscan = p_proj_sub.add_parser("scan", help="Scan workspace_root for git repos and register them")
+    p_pscan.add_argument("--root", default="", help="Directory to scan (default: workspace_root)")
+    p_pscan.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
+    p_pscan.add_argument("--all", action="store_true", help="Register all found repositories")
+    p_pscan.add_argument("-y", "--yes", action="store_true", help="Register all without prompting")
+    p_prem = p_proj_sub.add_parser("remove", help="Remove a project from registry")
+    p_prem.add_argument("target", help="Project slug, name, or key")
+    p_prem.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
+
+    p_reg = sub.add_parser("register", help="Register a project directory into workspace-registry.yaml")
+    p_reg.add_argument("path", help="Project directory path")
+    p_reg.add_argument("--name", default="", help="Project display name")
+    p_reg.add_argument("--description", default="", help="Project description")
+    p_reg.add_argument("--status", default="active", help="Project status")
+    p_reg.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
+
+    argv = sys.argv[1:]
+    if not argv or argv[0].startswith("-"):
+        argv = ["start"] + argv
+    args = parser.parse_args(argv)
+    cfg = core.load_config()
+
+    try:
+        if args.command == "check":
+            return cmd_check(cfg, getattr(args, "transport", ""))
+        if args.command == "stop":
+            return cmd_stop(args)
+        if args.command == "install":
+            return cmd_install(args)
+        if args.command == "config":
+            return cmd_config(args, cfg)
+        if args.command == "lock":
+            return cmd_lock(args, cfg)
+        if args.command == "vault":
+            return cmd_vault(args, cfg)
+        if args.command == "projects":
+            return cmd_projects(args, cfg)
+        if args.command == "register":
+            args.proj_action = "add"
+            return cmd_projects(args, cfg)
+        return cmd_start(args, cfg)
+    except ValueError as exc:
+        print(f"ht: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
