@@ -34,7 +34,9 @@
 ```bash
 herdr plugin install tomozard/herdr-agent-team -y
 ```
-จากนั้นเปิด `herdr` แล้วเรียก Action **`Start Agent Team`**, **`Configure Agent Team`**, หรือ **`Stop Agent Team`** (หรือรัน `herdr plugin action invoke --plugin herdr.agent-team start-team`)
+คำสั่งนี้จะติดตั้งปลั๊กอินและอัปเดต symlink `~/.local/bin/ht` ให้ชี้ไปยังปลั๊กอินเวอร์ชันล่าสุดโดยอัตโนมัติ จากนั้นเปิด `herdr` แล้วเรียก Action **`Start Agent Team`**, **`Configure Agent Team`**, หรือ **`Stop Agent Team`** (หรือรัน `herdr plugin action invoke --plugin herdr.agent-team start-team`)
+
+*(หากเคยติดตั้งแบบ manual symlink ไปยัง repo เก่าไว้ที่อื่น เช่น `which ht` ไม่ตรงกับ `~/.local/bin/ht` หรือยังไม่เห็นตัวเลือกใหม่ ให้รัน `herdr plugin install tomozard/herdr-agent-team -y` อีกครั้งแล้วตรวจด้วย `ht check`)*
 
 *(หากเครื่องใหม่ยังไม่มีไฟล์ `workspace-registry.yaml` หรือ `vault` สามารถสั่ง `ht config` → `w`/`p`/`v` หรือรัน `ht vault init` และ `ht projects scan` จากใน plugin / terminal ได้เลย)*
 

@@ -712,6 +712,7 @@ esac
             'min_herdr_version = "',
             'platforms = ["macos", "linux"]',
             "[[build]]",
+            'command = ["bin/ht", "install"]',
             "[[actions]]",
             "[[panes]]",
             'id = "start-team"',

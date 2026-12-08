@@ -24,6 +24,9 @@ command = [
   "bin/guard-bin/glab",
 ]
 
+[[build]]
+command = ["bin/ht", "install"]
+
 [[actions]]
 id = "start-team"
 title = "Start Agent Team"

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,20 @@ def cmd_check(cfg: dict, requested_transport: str = "") -> int:
     vault_path, activity_log = core.resolve_vault_paths(cfg, workspace_override=ws_root)
     projects = core.parse_workspace_registry(reg_path)
     print("Herdr Agent Team — Health Check")
+    ht_self = Path(__file__).resolve()
+    ht_sha = ""
+    if (core.ROOT_DIR / ".git").exists():
+        try:
+            git_bin = core.find_real_binary("git", "HERDR_REAL_GIT", str(core.ROOT_DIR / "bin" / "guard-bin")) or "git"
+            sha_proc = subprocess.run([git_bin, "-C", str(core.ROOT_DIR), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=2)
+            if sha_proc.returncode == 0 and sha_proc.stdout.strip():
+                ht_sha = f" ({sha_proc.stdout.strip()})"
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    print(f"  ht_bin:         {ht_self}{ht_sha}")
+    which_ht = shutil.which("ht")
+    if which_ht and Path(which_ht).resolve() != ht_self:
+        print(f"  ht_warning:     `ht` in PATH points to {which_ht} -> {Path(which_ht).resolve()} (stale symlink/binary?)")
     print(f"  transport:      {active_transport} (configured: {cfg.get('transport', 'auto')})")
     print(f"  config:         {core.resolve_config_path()}")
     print(f"  state:          {core.sessions_file().parent}")
@@ -752,6 +767,9 @@ def cmd_install(args: argparse.Namespace) -> int:
             dst.unlink()
         dst.symlink_to(src)
         print(f"Linked {dst} -> {src}")
+        resolved_which = shutil.which(name)
+        if resolved_which and Path(resolved_which).resolve() != src:
+            print(f"Warning: `{name}` in PATH currently resolves to {resolved_which} -> {Path(resolved_which).resolve()}")
     return 0
 
 
