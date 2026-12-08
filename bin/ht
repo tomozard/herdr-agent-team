@@ -43,13 +43,19 @@ def cmd_check(cfg: dict, requested_transport: str = "") -> int:
             git_bin = core.find_real_binary("git", "HERDR_REAL_GIT", str(core.ROOT_DIR / "bin" / "guard-bin")) or "git"
             sha_proc = subprocess.run([git_bin, "-C", str(core.ROOT_DIR), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=2)
             if sha_proc.returncode == 0 and sha_proc.stdout.strip():
-                ht_sha = f" ({sha_proc.stdout.strip()})"
+                ht_sha = sha_proc.stdout.strip()
         except (subprocess.TimeoutExpired, OSError):
             pass
-    print(f"  ht_bin:         {ht_self}{ht_sha}")
+    if not ht_sha:
+        ht_sha = _plugin_resolved_commit(core.ROOT_DIR)
+    print(f"  ht_bin:         {ht_self}" + (f" ({ht_sha})" if ht_sha else ""))
     which_ht = shutil.which("ht")
-    if which_ht and Path(which_ht).resolve() != ht_self:
-        print(f"  ht_warning:     `ht` in PATH points to {which_ht} -> {Path(which_ht).resolve()} (stale symlink/binary?)")
+    active_shim = os.environ.get("HERDR_HT_SHIM", "")
+    if which_ht:
+        which_res = Path(which_ht).resolve()
+        shim_res = Path(active_shim).resolve() if active_shim else None
+        if which_res != ht_self and which_res != shim_res:
+            print(f"  ht_warning:     `ht` in PATH points to {which_ht} -> {which_res} (stale symlink/binary?)")
     print(f"  transport:      {active_transport} (configured: {cfg.get('transport', 'auto')})")
     print(f"  config:         {core.resolve_config_path()}")
     print(f"  state:          {core.sessions_file().parent}")
@@ -756,19 +762,123 @@ def cmd_stop(args: argparse.Namespace) -> int:
         return 124
 
 
+def _herdr_config_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    if os.environ.get("HERDR_CONFIG_DIR"):
+        dirs.append(Path(os.path.expanduser(os.environ["HERDR_CONFIG_DIR"])))
+    if os.environ.get("XDG_CONFIG_HOME"):
+        dirs.append(Path(os.path.expanduser(os.environ["XDG_CONFIG_HOME"])) / "herdr")
+    dirs.append(Path(os.path.expanduser("~/.config/herdr")))
+    return dirs
+
+
+def _plugin_resolved_commit(root_dir: Path) -> str:
+    root_res = root_dir.resolve()
+    for cfg_dir in _herdr_config_dirs():
+        pj = cfg_dir / "plugins.json"
+        if not pj.is_file():
+            continue
+        try:
+            entries = json.loads(pj.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict) or item.get("plugin_id") != "herdr.agent-team":
+                continue
+            pr = item.get("plugin_root")
+            if pr and Path(str(pr)).resolve() == root_res:
+                src = item.get("source") if isinstance(item.get("source"), dict) else {}
+                commit = str(src.get("resolved_commit") or "").strip()
+                if commit:
+                    return commit[:7]
+    return ""
+
+
+def _render_plugin_shim() -> str:
+    return """#!/usr/bin/env python3
+\"\"\"Dynamic launcher for the active `herdr.agent-team` Herdr plugin.\"\"\"
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def _cfg_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    if os.environ.get("HERDR_CONFIG_DIR"):
+        dirs.append(Path(os.path.expanduser(os.environ["HERDR_CONFIG_DIR"])))
+    if os.environ.get("XDG_CONFIG_HOME"):
+        dirs.append(Path(os.path.expanduser(os.environ["XDG_CONFIG_HOME"])) / "herdr")
+    dirs.append(Path(os.path.expanduser("~/.config/herdr")))
+    return dirs
+
+
+def _resolve_ht() -> Path | None:
+    for cfg_root in _cfg_dirs():
+        pj = cfg_root / "plugins.json"
+        if pj.is_file():
+            try:
+                entries = json.loads(pj.read_text(encoding="utf-8"))
+                if isinstance(entries, list):
+                    for item in entries:
+                        if isinstance(item, dict) and item.get("plugin_id") == "herdr.agent-team":
+                            root = item.get("plugin_root")
+                            if root:
+                                cand = Path(str(root)) / "bin" / "ht"
+                                if cand.is_file():
+                                    return cand
+            except Exception:
+                pass
+        for kind in ("local", "github"):
+            pdir = cfg_root / "plugins" / kind
+            if pdir.is_dir():
+                for d in sorted(pdir.glob("herdr.agent-team*")):
+                    cand = d / "bin" / "ht"
+                    if cand.is_file():
+                        return cand
+    return None
+
+
+def main() -> int:
+    target = _resolve_ht()
+    if target is None:
+        sys.stderr.write(
+            "ht: could not locate installed herdr.agent-team plugin "
+            "(run `herdr plugin install tomozard/herdr-agent-team -y`)\\n"
+        )
+        return 127
+    os.environ["HERDR_HT_SHIM"] = str(Path(__file__).resolve())
+    os.execv(sys.executable, [sys.executable, str(target), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     target_dir = Path(os.path.expanduser(args.dir or "~/.local/bin"))
     target_dir.mkdir(parents=True, exist_ok=True)
     src = Path(__file__).resolve()
+    use_shim = bool(getattr(args, "plugin_shim", False)) or ".tmp-install-" in str(src)
     names = [args.name] if args.name else ["ht"]
     for name in names:
         dst = target_dir / name
         if dst.exists() or dst.is_symlink():
             dst.unlink()
-        dst.symlink_to(src)
-        print(f"Linked {dst} -> {src}")
+        if use_shim:
+            dst.write_text(_render_plugin_shim(), encoding="utf-8")
+            dst.chmod(0o755)
+            print(f"Installed plugin launcher {dst}")
+        else:
+            dst.symlink_to(src)
+            print(f"Linked {dst} -> {src}")
         resolved_which = shutil.which(name)
-        if resolved_which and Path(resolved_which).resolve() != src:
+        if resolved_which and Path(resolved_which).resolve() != (dst.resolve() if use_shim else src):
             print(f"Warning: `{name}` in PATH currently resolves to {resolved_which} -> {Path(resolved_which).resolve()}")
     return 0
 
@@ -893,9 +1003,10 @@ def main() -> int:
     p_stop.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
     p_stop.add_argument("--dry-run", action="store_true", help="Print spaces that would close without closing them")
 
-    p_inst = sub.add_parser("install", help="Create `ht` symlink in ~/.local/bin")
+    p_inst = sub.add_parser("install", help="Create `ht` symlink or plugin shim in ~/.local/bin")
     p_inst.add_argument("--dir", help="Target bin directory (default: ~/.local/bin)")
     p_inst.add_argument("--name", help="Custom command name instead of ht")
+    p_inst.add_argument("--plugin-shim", action="store_true", help="Install a dynamic launcher pointing to the active Herdr plugin root")
 
     p_cfg = sub.add_parser("config", help="Configure default runtimes and workflow mode")
     p_cfg.add_argument("--show", action="store_true", help="Print current config JSON")

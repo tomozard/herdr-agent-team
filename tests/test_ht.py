@@ -588,6 +588,34 @@ esac
         res = subprocess.run([str(ht), "check"], env=env, capture_output=True, text=True, check=True)
         self.assertIn("Herdr Agent Team", res.stdout)
 
+        # --plugin-shim resolves dynamically from HERDR_CONFIG_DIR/plugins.json
+        shim_dir = self.tmp_path / "shim_bin"
+        herdr_cfg = self.tmp_path / "herdr_cfg"
+        herdr_cfg.mkdir(parents=True)
+        (herdr_cfg / "plugins.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "plugin_id": "herdr.agent-team",
+                        "plugin_root": str(ROOT),
+                        "source": {"resolved_commit": "deadbeef1234"},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [str(BIN / "ht"), "install", "--dir", str(shim_dir), "--plugin-shim"],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        shim_ht = shim_dir / "ht"
+        self.assertFalse(shim_ht.is_symlink())
+        shim_env = dict(env)
+        shim_env["HERDR_CONFIG_DIR"] = str(herdr_cfg)
+        shim_res = subprocess.run([str(shim_ht), "check"], env=shim_env, capture_output=True, text=True, check=True)
+        self.assertIn("ht_bin:", shim_res.stdout)
+        self.assertIn("deadbee", shim_res.stdout)
+
     def test_plugin_env_dirs_precedence(self) -> None:
         from unittest import mock
 
@@ -712,7 +740,7 @@ esac
             'min_herdr_version = "',
             'platforms = ["macos", "linux"]',
             "[[build]]",
-            'command = ["bin/ht", "install"]',
+            'command = ["bin/ht", "install", "--plugin-shim"]',
             "[[actions]]",
             "[[panes]]",
             'id = "start-team"',
