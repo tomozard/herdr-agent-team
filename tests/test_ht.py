@@ -1083,8 +1083,10 @@ esac
         pm_prompt = core.load_role_prompt("pm").lower()
         self.assertIn("parallel", pm_prompt)
         self.assertIn("human approval", pm_prompt)
+        self.assertIn("turnaround time", pm_prompt)
         self.assertIn("parallel", joined.lower())
         self.assertIn("explicit permission", joined.lower())
+        self.assertIn("shorter task duration", joined.lower())
 
     def test_decision_api_user_agent_and_http_error_message(self) -> None:
         import io
