@@ -20,25 +20,6 @@ MODE_ALLOWED_ROLES = {
     "implement": {"sa", "researcher", "investigator", "coder", "refactor", "reviewer", "tester", "documenter"},
 }
 WRITER_ROLES = {"coder", "refactor"}
-PROTECTED_BRANCHES = {"main", "master", "dev", "uat", "prod"}
-
-
-def prepare_work_branch(cwd: str, work_branch: str) -> None:
-    if not work_branch:
-        return
-    if work_branch in PROTECTED_BRANCHES:
-        raise ValueError(f"Refusing protected branch as --work-branch: {work_branch}")
-    guard_dir = str(core.ROOT_DIR / "bin" / "guard-bin")
-    git_bin = core.find_real_binary("git", "HERDR_REAL_GIT", guard_dir) or "/usr/bin/git"
-    cur = subprocess.run([git_bin, "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True, timeout=15).stdout.strip()
-    if cur == work_branch:
-        return
-    exists = subprocess.run([git_bin, "-C", cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}"], timeout=15)
-    cmd = [git_bin, "-C", cwd, "checkout", "-q"]
-    if exists.returncode != 0:
-        cmd.append("-b")
-    cmd.append(work_branch)
-    subprocess.run(cmd, check=True, timeout=15)
 
 
 def main() -> int:
@@ -56,7 +37,9 @@ def main() -> int:
     parser.add_argument("--mode", default="", help="Project mode: explore, quick, fix, implement, or auto")
     parser.add_argument("--runtime", default="", help="Runtime override (agy|pi|claude|opencode|codex)")
     parser.add_argument("--model", default="", help="Model override")
+    parser.add_argument("--instance", default="", help="Instance suffix for Swarm workers (e.g. auth, issue-12)")
     parser.add_argument("--work-branch", default="", help="Feature branch to create/checkout for writers")
+    parser.add_argument("--worktree", action="store_true", help="Create/use an isolated git worktree (recommended for parallel writers)")
     parser.add_argument("--knowledge-source", choices=["repository", "vault"], default="repository", help="Task source: repository or vault")
     parser.add_argument("--vault-read-scope", default="", help="Readable descendant path under vault root (investigator only)")
     parser.add_argument("--vault-write-scope", default="", help="Writable note/log path under vault root (documenter only)")
@@ -130,11 +113,24 @@ def main() -> int:
         print("hteam-spawn: --controller <id> (or $HC_TERMINAL_ID / $HERDR_PANE_ID) is required", file=sys.stderr)
         return 2
 
+    safe_inst = core.sanitize_slug_part(args.instance)
+    work_branch = args.work_branch
+    if args.worktree and not work_branch:
+        work_branch = f"swarm/{args.role}-{safe_inst or '1'}"
+    effective_cwd = args.cwd
+
     try:
         rt, model = core.resolve_role_selection(args.role, cfg, args.runtime, args.model, fallback_missing=True)
-        if not args.dry_run and args.role in WRITER_ROLES and args.work_branch:
-            prepare_work_branch(args.cwd, args.work_branch)
-    except (ValueError, subprocess.CalledProcessError) as exc:
+        if args.worktree:
+            if work_branch in core.PROTECTED_BRANCHES:
+                raise ValueError(f"Refusing protected branch as --work-branch: {work_branch}")
+            if args.dry_run:
+                effective_cwd = str(core.preview_worktree_path(args.project, work_branch))
+            else:
+                effective_cwd, _ = core.create_swarm_worktree(args.cwd, work_branch, args.project, args.instance)
+        elif not args.dry_run and args.role in WRITER_ROLES and work_branch:
+            core.prepare_work_branch(args.cwd, work_branch)
+    except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"hteam-spawn: {exc}", file=sys.stderr)
         return 2
 
@@ -164,19 +160,26 @@ def main() -> int:
                 f"- Approved write target: {resolved_write_scope}\n"
                 f"- Rule: Edit ONLY approved write target; other new Vault notes must have YAML frontmatter with non-empty `type:`.\n"
             )
+    wt_lines = (
+        f"- Worktree: {effective_cwd} (branch: {work_branch}; repo root: {args.cwd})\n"
+        f"- Rule: Work ONLY inside this isolated worktree and commit to `{work_branch}`; do NOT modify other worktrees or the main checkout.\n"
+        if args.worktree
+        else ""
+    )
     footer = (
         f"\n---\nRuntime ({runtime_kind})\n"
         f"- Role: {args.role} (mode={mode}, repo_mode={repo_mode}, knowledge_source={knowledge_source})\n"
+        f"{wt_lines}"
         f"{vault_lines}"
         f"- Report back to controller `{controller}` using: {report_cmd}\n"
     )
-    label = f"{args.role}-{args.project}"
+    label = f"{args.role}-{args.project}-{safe_inst}" if safe_inst else f"{args.role}-{args.project}"
     agent_argv, extra_env = core.build_agent_argv(
         role=args.role,
         runtime=rt,
         model=model,
         label=label,
-        cwd=args.cwd,
+        cwd=effective_cwd,
         role_prompt=role_prompt,
         initial_prompt=brief_text + footer,
     )
@@ -198,8 +201,13 @@ def main() -> int:
                 {
                     "transport": transport,
                     "role": args.role,
+                    "instance": safe_inst,
+                    "label": label,
                     "mode": mode,
                     "repo_mode": repo_mode,
+                    "cwd": effective_cwd,
+                    "work_branch": work_branch,
+                    "worktree": bool(args.worktree),
                     "knowledge_source": knowledge_source,
                     "vault_path": vault_path,
                     "activity_log": activity_log,
@@ -219,7 +227,7 @@ def main() -> int:
     if transport == "tui":
         herdr = core.herdr_tui_bin()
         pane_id = core.tui_split_and_run(
-            args.cwd,
+            effective_cwd,
             full_argv,
             direction="right",
             target_pane=controller,
@@ -232,7 +240,12 @@ def main() -> int:
                 {
                     "transport": "tui",
                     "role": args.role,
+                    "instance": safe_inst,
+                    "label": label,
                     "mode": mode,
+                    "cwd": effective_cwd,
+                    "work_branch": work_branch,
+                    "worktree": bool(args.worktree),
                     "runtime": rt,
                     "model": model,
                     "pane_id": pane_id,
@@ -253,7 +266,7 @@ def main() -> int:
         "--name",
         label,
         "--cwd",
-        args.cwd,
+        effective_cwd,
         "--parent",
         controller,
         "--label",
@@ -265,7 +278,26 @@ def main() -> int:
         "--",
     ] + full_argv
     res = core.run_json_cmd(cmd)
-    print(json.dumps({"transport": "app", "role": args.role, "mode": mode, "runtime": rt, "model": model, "terminal": res.get("address", ""), "parent": controller}, indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "transport": "app",
+                "role": args.role,
+                "instance": safe_inst,
+                "label": label,
+                "mode": mode,
+                "cwd": effective_cwd,
+                "work_branch": work_branch,
+                "worktree": bool(args.worktree),
+                "runtime": rt,
+                "model": model,
+                "terminal": res.get("address", ""),
+                "parent": controller,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 

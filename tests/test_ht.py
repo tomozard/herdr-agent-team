@@ -1081,12 +1081,14 @@ esac
         self.assertNotIn("never read/scan", joined)
         # PM role prompt and startup brief enforce Human approval before parallel work.
         pm_prompt = core.load_role_prompt("pm").lower()
-        self.assertIn("parallel", pm_prompt)
+        self.assertIn("swarm mode", pm_prompt)
         self.assertIn("human approval", pm_prompt)
         self.assertIn("turnaround time", pm_prompt)
-        self.assertIn("parallel", joined.lower())
+        self.assertIn("worktree cleanup", pm_prompt)
+        self.assertIn("swarm mode", joined.lower())
         self.assertIn("explicit permission", joined.lower())
         self.assertIn("shorter task duration", joined.lower())
+        self.assertIn("worktree cleanup", joined.lower())
 
     def test_decision_api_user_agent_and_http_error_message(self) -> None:
         import io
@@ -1256,6 +1258,95 @@ esac
         with self.assertRaises(RuntimeError) as ctx:
             core.run_json_cmd([sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.2)
         self.assertIn("timed out", str(ctx.exception))
+
+    def test_swarm_worktree_instance_and_safe_cleanup(self) -> None:
+        import shutil
+        from unittest import mock
+
+        real_git = shutil.which("git") or "/usr/bin/git"
+        env = self._env()
+        env["HERDR_REAL_GIT"] = real_git
+
+        brief = self.tmp_path / "swarm_brief.md"
+        brief.write_text("Implement auth module", encoding="utf-8")
+
+        # 1. hteam-spawn --instance & --worktree --dry-run produces isolated label/worktree preview without creating it.
+        dry = subprocess.run(
+            [
+                str(BIN / "hteam-spawn"),
+                "coder",
+                str(brief),
+                "--project",
+                "demo_app",
+                "--cwd",
+                str(self.project_dir),
+                "--controller",
+                "t10",
+                "--mode",
+                "implement",
+                "--instance",
+                "auth",
+                "--work-branch",
+                "feat/auth",
+                "--worktree",
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dry_data = json.loads(dry.stdout)
+        self.assertEqual(dry_data["label"], "coder-demo_app-auth")
+        self.assertEqual(dry_data["instance"], "auth")
+        self.assertTrue(dry_data["worktree"])
+        self.assertIn("feat-auth", dry_data["cwd"])
+        self.assertFalse(Path(dry_data["cwd"]).exists())
+
+        # 2. Real git repo with two isolated Swarm worktrees + safe cleanup checks.
+        repo = self.tmp_path / "swarm_repo"
+        repo.mkdir(parents=True)
+        subprocess.run([real_git, "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run([real_git, "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run([real_git, "-C", str(repo), "config", "user.name", "Tester"], check=True)
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run([real_git, "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run([real_git, "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        with mock.patch.dict(os.environ, {"HT_CONFIG": env["HT_CONFIG"], "HT_STATE_DIR": env["HT_STATE_DIR"], "HERDR_REAL_GIT": real_git}, clear=False):
+            wt_auth, base_ref = core.create_swarm_worktree(str(repo), "feat/auth", "demo_app", "auth")
+            wt_ui, _ = core.create_swarm_worktree(str(repo), "feat/ui", "demo_app", "ui")
+            self.assertEqual(base_ref, "main")
+            self.assertNotEqual(wt_auth, wt_ui)
+            self.assertTrue(Path(wt_auth).is_dir())
+            self.assertTrue(Path(wt_ui).is_dir())
+
+            # List via `ht worktree list --json`
+            listed = subprocess.run([str(BIN / "ht"), "worktree", "list", "--json"], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(len(json.loads(listed.stdout)["worktrees"]), 2)
+
+            # Dirty worktree must NOT be deleted on safe cleanup.
+            (Path(wt_auth) / "auth.txt").write_text("wip\n", encoding="utf-8")
+            dirty_clean = subprocess.run([str(BIN / "ht"), "worktree", "cleanup", wt_auth], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(dirty_clean.stdout)["worktrees"][0]["status"], "skipped_dirty")
+            self.assertTrue(Path(wt_auth).is_dir())
+
+            # Committed but unmerged worktree must NOT be deleted on safe cleanup.
+            subprocess.run([real_git, "-C", wt_auth, "add", "auth.txt"], check=True)
+            subprocess.run([real_git, "-C", wt_auth, "commit", "-m", "add auth"], check=True, capture_output=True)
+            unmerged_clean = subprocess.run([str(BIN / "ht"), "worktree", "cleanup", wt_auth], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(unmerged_clean.stdout)["worktrees"][0]["status"], "skipped_unmerged")
+            self.assertTrue(Path(wt_auth).is_dir())
+
+            # Once merged into main, safe cleanup removes both clean worktrees cleanly.
+            subprocess.run([real_git, "-C", str(repo), "merge", "--no-ff", "feat/auth", "-m", "merge auth"], check=True, capture_output=True)
+            final_clean = subprocess.run([str(BIN / "ht"), "worktree", "cleanup"], env=env, capture_output=True, text=True, check=True)
+            statuses = {item["branch"]: item["status"] for item in json.loads(final_clean.stdout)["worktrees"]}
+            self.assertEqual(statuses["feat/auth"], "removed")
+            self.assertEqual(statuses["feat/ui"], "removed")
+            self.assertFalse(Path(wt_auth).exists())
+            self.assertFalse(Path(wt_ui).exists())
+            self.assertEqual(core.load_tracked_worktrees(), {})
 
 
 if __name__ == "__main__":

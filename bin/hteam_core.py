@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+PROTECTED_BRANCHES = {"main", "master", "dev", "uat", "prod", "staging", "production", "release"}
 
 
 def default_config_path() -> Path:
@@ -1247,16 +1248,215 @@ def load_tracked_space_entries() -> dict[str, dict[str, str]]:
     return spaces if isinstance(spaces, dict) else {}
 
 
+def _prune_or_unlink_sessions(sf: Path, data: dict[str, Any]) -> None:
+    if data.get("spaces") or data.get("worktrees"):
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    else:
+        sf.unlink(missing_ok=True)
+
+
 def clear_tracked_spaces(keep_control: bool = False) -> None:
     sf = sessions_file()
     if not sf.is_file():
         return
-    if not keep_control:
-        sf.unlink(missing_ok=True)
+    data = _read_json_safe(sf)
+    if keep_control:
+        data["spaces"] = {k: v for k, v in (data.get("spaces") or {}).items() if (v or {}).get("kind") == "control"}
+    else:
+        data.pop("spaces", None)
+    _prune_or_unlink_sessions(sf, data)
+
+
+def sanitize_slug_part(text: str) -> str:
+    """Normalize a branch/project/instance segment for safe filesystem paths and labels."""
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", (text or "").strip()).strip("-.")
+
+
+def worktrees_base_dir() -> Path:
+    return sessions_file().parent / "worktrees"
+
+
+def preview_worktree_path(project: str, branch: str) -> Path:
+    proj = sanitize_slug_part(project) or "project"
+    br = sanitize_slug_part(branch.replace("/", "-")) or "swarm"
+    return worktrees_base_dir() / proj / br
+
+
+def _real_git_bin() -> str:
+    return find_real_binary("git", "HERDR_REAL_GIT", str(ROOT_DIR / "bin" / "guard-bin")) or "/usr/bin/git"
+
+
+def _git_run(args: list[str], cwd: str = "", timeout: float = 15.0, check: bool = False) -> subprocess.CompletedProcess[str]:
+    cmd = [_real_git_bin()]
+    if cwd:
+        cmd.extend(["-C", cwd])
+    cmd.extend(args)
+    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout)
+
+
+def record_tracked_worktree(
+    repo_cwd: str,
+    worktree_path: str,
+    branch: str,
+    project: str,
+    instance: str = "",
+    base_ref: str = "",
+) -> None:
+    sf = sessions_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    data = _read_json_safe(sf)
+    wts = data.setdefault("worktrees", {})
+    wts[str(worktree_path)] = {
+        "repo": str(repo_cwd),
+        "path": str(worktree_path),
+        "branch": branch,
+        "project": project,
+        "instance": instance,
+        "base_ref": base_ref,
+    }
+    sf.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def load_tracked_worktrees() -> dict[str, dict[str, str]]:
+    data = _read_json_safe(sessions_file())
+    wts = data.get("worktrees") or {}
+    return wts if isinstance(wts, dict) else {}
+
+
+def _remove_tracked_worktree(wt_path: str) -> None:
+    sf = sessions_file()
+    if not sf.is_file():
         return
     data = _read_json_safe(sf)
-    data["spaces"] = {k: v for k, v in (data.get("spaces") or {}).items() if (v or {}).get("kind") == "control"}
-    sf.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    wts = data.get("worktrees")
+    if isinstance(wts, dict):
+        wts.pop(str(wt_path), None)
+        if not wts:
+            data.pop("worktrees", None)
+    _prune_or_unlink_sessions(sf, data)
+
+
+def prepare_work_branch(cwd: str, work_branch: str) -> None:
+    """Create or checkout a non-protected branch inside cwd."""
+    if not work_branch:
+        return
+    if work_branch in PROTECTED_BRANCHES:
+        raise ValueError(f"Refusing protected branch as --work-branch: {work_branch}")
+    cur = _git_run(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, check=True).stdout.strip()
+    if cur == work_branch:
+        return
+    exists = _git_run(["show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}"], cwd=cwd)
+    cmd = ["checkout", "-q"]
+    if exists.returncode != 0:
+        cmd.append("-b")
+    cmd.append(work_branch)
+    _git_run(cmd, cwd=cwd, check=True)
+
+
+def create_swarm_worktree(repo_cwd: str, work_branch: str, project: str, instance: str = "") -> tuple[str, str]:
+    """Provision or reuse an isolated git worktree for a Swarm worker branch."""
+    if not work_branch:
+        raise ValueError("--worktree requires a non-empty --work-branch")
+    if work_branch in PROTECTED_BRANCHES:
+        raise ValueError(f"Refusing protected branch as --work-branch: {work_branch}")
+    repo_root = _git_run(["rev-parse", "--show-toplevel"], cwd=repo_cwd, check=True).stdout.strip()
+    base_sym = _git_run(["symbolic-ref", "--short", "HEAD"], cwd=repo_root)
+    base_ref = base_sym.stdout.strip() if base_sym.returncode == 0 and base_sym.stdout.strip() else _git_run(["rev-parse", "HEAD"], cwd=repo_root, check=True).stdout.strip()
+
+    wt_path = preview_worktree_path(project, work_branch)
+    if wt_path.exists():
+        cur_proc = _git_run(["rev-parse", "--abbrev-ref", "HEAD"], cwd=str(wt_path))
+        cur_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+        if cur_branch != work_branch:
+            raise ValueError(f"Worktree path {wt_path} already exists on branch '{cur_branch}', expected '{work_branch}'")
+        record_tracked_worktree(repo_root, str(wt_path), work_branch, project, instance=instance, base_ref=base_ref)
+        return str(wt_path), base_ref
+
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    exists = _git_run(["show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}"], cwd=repo_root)
+    add_cmd = ["worktree", "add"]
+    if exists.returncode == 0:
+        add_cmd.extend([str(wt_path), work_branch])
+    else:
+        add_cmd.extend(["-b", work_branch, str(wt_path), "HEAD"])
+    proc = _git_run(add_cmd, cwd=repo_root, timeout=20.0)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"Failed to create worktree at {wt_path}")
+    record_tracked_worktree(repo_root, str(wt_path), work_branch, project, instance=instance, base_ref=base_ref)
+    return str(wt_path), base_ref
+
+
+def _is_branch_merged(repo_root: str, branch: str, base_ref: str) -> bool:
+    """Return True if branch does not exist anymore or its tip is reachable from HEAD or base_ref."""
+    ref = f"refs/heads/{branch}"
+    if _git_run(["show-ref", "--verify", "--quiet", ref], cwd=repo_root).returncode != 0:
+        return True
+    targets = ["HEAD"]
+    if base_ref and base_ref not in targets:
+        targets.append(base_ref)
+    for target in targets:
+        if _git_run(["merge-base", "--is-ancestor", ref, target], cwd=repo_root).returncode == 0:
+            return True
+    return False
+
+
+def cleanup_worktree(wt_path: str, force: bool = False) -> dict[str, Any]:
+    """Safely remove a tracked Swarm worktree once clean and merged (unless force=True)."""
+    tracked = load_tracked_worktrees()
+    meta = tracked.get(str(wt_path)) or {}
+    repo_root = meta.get("repo", "")
+    branch = meta.get("branch", "")
+    base_ref = meta.get("base_ref", "")
+    p = Path(wt_path)
+
+    if not p.exists():
+        if repo_root and os.path.isdir(repo_root):
+            _git_run(["worktree", "prune"], cwd=repo_root)
+        _remove_tracked_worktree(wt_path)
+        return {"path": str(wt_path), "branch": branch, "status": "pruned_missing"}
+
+    if not repo_root or not os.path.isdir(repo_root):
+        top = _git_run(["rev-parse", "--git-common-dir"], cwd=str(p))
+        if top.returncode == 0 and top.stdout.strip():
+            repo_root = str(Path(os.path.abspath(os.path.join(str(p), top.stdout.strip()))).parent)
+
+    if not force:
+        st = _git_run(["status", "--porcelain"], cwd=str(p))
+        if st.returncode != 0 or st.stdout.strip():
+            return {"path": str(wt_path), "branch": branch, "status": "skipped_dirty"}
+        if repo_root and branch and not _is_branch_merged(repo_root, branch, base_ref):
+            return {"path": str(wt_path), "branch": branch, "status": "skipped_unmerged"}
+
+    rm_args = ["worktree", "remove"]
+    if force:
+        rm_args.append("--force")
+    rm_args.append(str(p))
+    if repo_root and os.path.isdir(repo_root):
+        res = _git_run(rm_args, cwd=repo_root, timeout=20.0)
+        if res.returncode != 0:
+            return {
+                "path": str(wt_path),
+                "branch": branch,
+                "status": "error",
+                "detail": (res.stderr or res.stdout).strip(),
+            }
+        _git_run(["worktree", "prune"], cwd=repo_root)
+    else:
+        return {"path": str(wt_path), "branch": branch, "status": "error", "detail": "repository root not found"}
+
+    _remove_tracked_worktree(wt_path)
+    return {"path": str(wt_path), "branch": branch, "status": "removed"}
+
+
+def cleanup_all_tracked_worktrees(force: bool = False, project: str = "") -> list[dict[str, Any]]:
+    """Safely clean up all tracked Swarm worktrees (or those matching project)."""
+    results: list[dict[str, Any]] = []
+    for wt_path, meta in list(load_tracked_worktrees().items()):
+        if project and (meta or {}).get("project") != project:
+            continue
+        results.append(cleanup_worktree(wt_path, force=force))
+    return results
 
 
 def _is_guard_bin_file(path_str: str, guard_dir: str) -> bool:

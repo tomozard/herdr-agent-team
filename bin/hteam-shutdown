@@ -115,12 +115,26 @@ def _detach_cmd(cmd: list[str]) -> None:
     )
 
 
+def _cleanup_worktrees(dry_run: bool, force: bool) -> list[dict]:
+    if dry_run:
+        return [
+            {
+                "path": path,
+                "branch": (meta or {}).get("branch", ""),
+                "status": "would_check",
+            }
+            for path, meta in core.load_tracked_worktrees().items()
+        ]
+    return core.cleanup_all_tracked_worktrees(force=force)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="hteam-shutdown")
     parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
     parser.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
     parser.add_argument("--close-terminal", metavar="TID", help="Close only the Herdr App tab/space hosting TID")
     parser.add_argument("--close-pane", metavar="PANE_ID", help="Close only the Herdr TUI pane PANE_ID")
+    parser.add_argument("--force-clean-worktrees", action="store_true", help="Force-remove tracked Swarm worktrees even if dirty or unmerged")
     parser.add_argument("--dry-run", action="store_true", help="Print actions without closing panels")
     args = parser.parse_args()
 
@@ -168,8 +182,9 @@ def main() -> int:
 
         if not args.dry_run:
             core.clear_tracked_spaces(keep_control=args.keep_orchestrator)
+        wt_results = _cleanup_worktrees(args.dry_run, args.force_clean_worktrees)
 
-        print(json.dumps({"transport": "tui", "closed": closed, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
+        print(json.dumps({"transport": "tui", "closed": closed, "worktrees": wt_results, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
         return 0
 
     app = core.herdr_app_bin()
@@ -204,8 +219,9 @@ def main() -> int:
 
     if not args.dry_run:
         core.clear_tracked_spaces(keep_control=args.keep_orchestrator)
+    wt_results = _cleanup_worktrees(args.dry_run, args.force_clean_worktrees)
 
-    print(json.dumps({"transport": "app", "closed": closed, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
+    print(json.dumps({"transport": "app", "closed": closed, "worktrees": wt_results, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
     return 0
 
 

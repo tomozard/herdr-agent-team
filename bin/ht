@@ -752,6 +752,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
         cmd += ["--transport", args.transport]
     if args.keep_orchestrator:
         cmd.append("--keep-orchestrator")
+    if getattr(args, "force_clean_worktrees", False):
+        cmd.append("--force-clean-worktrees")
     if args.dry_run:
         cmd.append("--dry-run")
     try:
@@ -883,6 +885,34 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_worktree(args: argparse.Namespace) -> int:
+    action = getattr(args, "wt_action", "list") or "list"
+    if action == "cleanup":
+        target = getattr(args, "path", "") or ""
+        force = bool(getattr(args, "force", False))
+        project = getattr(args, "project", "") or ""
+        results = [core.cleanup_worktree(target, force=force)] if target else core.cleanup_all_tracked_worktrees(force=force, project=project)
+        print(json.dumps({"worktrees": results}, indent=2, ensure_ascii=False))
+        return 0
+    tracked = core.load_tracked_worktrees()
+    project = getattr(args, "project", "") or ""
+    rows = [
+        {**meta, "path": p, "exists": os.path.isdir(p)}
+        for p, meta in tracked.items()
+        if not project or (meta or {}).get("project") == project
+    ]
+    if getattr(args, "json", False):
+        print(json.dumps({"worktrees": rows}, indent=2, ensure_ascii=False))
+    elif not rows:
+        print("No tracked Swarm worktrees.")
+    else:
+        for r in rows:
+            inst = f" [{r['instance']}]" if r.get("instance") else ""
+            state = "exists" if r["exists"] else "missing"
+            print(f"{r.get('project', '-')}{inst}\t{r.get('branch', '-')}\t{state}\t{r['path']}")
+    return 0
+
+
 def cmd_vault(args: argparse.Namespace, cfg: dict) -> int:
     vault_arg = getattr(args, "vault_path", "")
     log_arg = getattr(args, "activity_log", "")
@@ -1001,6 +1031,7 @@ def main() -> int:
     p_stop = sub.add_parser("stop", help="Close all Agent Team panels/spaces/workspaces in Herdr")
     p_stop.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
     p_stop.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
+    p_stop.add_argument("--force-clean-worktrees", action="store_true", help="Force-remove tracked Swarm worktrees even if dirty or unmerged")
     p_stop.add_argument("--dry-run", action="store_true", help="Print spaces that would close without closing them")
 
     p_inst = sub.add_parser("install", help="Create `ht` symlink or plugin shim in ~/.local/bin")
@@ -1055,6 +1086,17 @@ def main() -> int:
     p_reg.add_argument("--status", default="active", help="Project status")
     p_reg.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
 
+    p_wt = sub.add_parser("worktree", help="List or safely clean up tracked Swarm git worktrees")
+    p_wt_sub = p_wt.add_subparsers(dest="wt_action")
+    p_wt_list = p_wt_sub.add_parser("list", help="List tracked Swarm worktrees")
+    p_wt_list.add_argument("--project", default="", help="Filter by project slug")
+    p_wt_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_wt_clean = p_wt_sub.add_parser("cleanup", help="Safely remove clean & merged Swarm worktrees")
+    p_wt_clean.add_argument("path", nargs="?", default="", help="Specific worktree path to clean (default: all tracked)")
+    p_wt_clean.add_argument("--project", default="", help="Filter by project slug")
+    p_wt_clean.add_argument("--force", action="store_true", help="Force removal even if dirty or unmerged")
+    p_wt_clean.add_argument("--json", action="store_true", help="Output JSON")
+
     argv = sys.argv[1:]
     if not argv or argv[0].startswith("-"):
         argv = ["start"] + argv
@@ -1079,6 +1121,8 @@ def main() -> int:
         if args.command == "register":
             args.proj_action = "add"
             return cmd_projects(args, cfg)
+        if args.command == "worktree":
+            return cmd_worktree(args)
         return cmd_start(args, cfg)
     except ValueError as exc:
         print(f"ht: {exc}", file=sys.stderr)
