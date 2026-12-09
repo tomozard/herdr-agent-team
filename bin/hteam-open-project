@@ -73,9 +73,10 @@ def build_pm_brief(
         f"   - `fix`: bugfix + independent diff review (`coder`, `refactor`, `reviewer`, `investigator`, `documenter`) — NO full test loop\n"
         f"   - `implement`: full feature loop (`sa`, `researcher`, `investigator`, `coder`, `refactor`, `reviewer`, `tester`, `documenter`)\n"
         f"   - `auto`: classify each request via `hteam-decide` (`{dm_desc}` -> `explore`/`quick`/`fix`/`implement`){auto_note}\n"
-        f"5. **Spawn subordinate in child terminal:**\n"
+        f"5. **Parallel work evaluation & mandatory Human permission:** Before spawning multiple agents, check whether the main task and any secondary/subordinate tasks are independent and safe to run in parallel (without conflicting edits). **Never run tasks in parallel on your own** — if parallel execution is possible, propose the main vs secondary breakdown to the Human in Thai and ask for explicit permission first; wait for approval before spawning concurrent panes (otherwise run sequentially).\n"
+        f"6. **Spawn subordinate in child terminal:**\n"
         f"   {spawn_bin} <role> <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode}\n"
-        f"6. Reply `[ACK]` to Orchestrator ({controller}) when ready (`{ack_cmd}`), then interact directly with the Human in Thai.\n"
+        f"7. Reply `[ACK]` to Orchestrator ({controller}) when ready (`{ack_cmd}`), then interact directly with the Human in Thai.\n"
     )
 
 

@@ -1079,6 +1079,12 @@ esac
         self.assertIn("architecture/login_flow.md", joined)
         self.assertIn("vault search", joined)
         self.assertNotIn("never read/scan", joined)
+        # PM role prompt and startup brief enforce Human approval before parallel work.
+        pm_prompt = core.load_role_prompt("pm").lower()
+        self.assertIn("parallel", pm_prompt)
+        self.assertIn("human approval", pm_prompt)
+        self.assertIn("parallel", joined.lower())
+        self.assertIn("explicit permission", joined.lower())
 
     def test_decision_api_user_agent_and_http_error_message(self) -> None:
         import io
