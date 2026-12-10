@@ -1081,15 +1081,15 @@ esac
         self.assertIn("architecture/login_flow.md", joined)
         self.assertIn("vault search", joined)
         self.assertNotIn("never read/scan", joined)
-        # PM role prompt and startup brief enforce Human approval before parallel work.
+        # PM role prompt and startup brief enforce right-sized parallelism, pipeline scheduling, and worktree cleanup.
         pm_prompt = core.load_role_prompt("pm").lower()
-        self.assertIn("swarm mode", pm_prompt)
-        self.assertIn("human approval", pm_prompt)
+        self.assertIn("never over-spawn", pm_prompt)
+        self.assertIn("verification pipeline", pm_prompt)
         self.assertIn("turnaround time", pm_prompt)
         self.assertIn("worktree cleanup", pm_prompt)
-        self.assertIn("swarm mode", joined.lower())
-        self.assertIn("explicit permission", joined.lower())
-        self.assertIn("shorter task duration", joined.lower())
+        self.assertIn("right-sized parallelism", joined.lower())
+        self.assertIn("never over-spawn", joined.lower())
+        self.assertIn("pipeline without idle waits", joined.lower())
         self.assertIn("worktree cleanup", joined.lower())
 
     def test_decision_api_user_agent_and_http_error_message(self) -> None:
