@@ -27,7 +27,7 @@
    - `implement`: พัฒนาเต็มลูปครบทีม (`sa`, `coder`, `reviewer`, `tester`, `documenter`, ...)
    - `auto`: ใช้ Decision Model (`opencode-go`, `opencode`, `openai`, `gemini`, `jev`, `subq` `subq-snap-1.3`) ช่วยตัดสินโหมดให้อัตโนมัติตามคำสั่งงาน (ตั้งค่าใน `ht config` → `d`)
 8. **Parallelism แบบพอดีงาน (Right-Sized) + Pipeline ไม่รอเก้อ + Git Worktree**
-   - PM ประเมินก่อนเสมอว่า **ใช้ `coder` 1 ตัวพอหรือไม่** — ถ้าพอก็ใช้แค่ 1 ตัวเพื่อไม่แตก agent เกินจำเป็น; ถ้างานแยกเป็นส่วนอิสระที่ทำขนานแล้วเร็วขึ้นจริง จึงเพิ่ม `coder` โดยแยก `--instance` + `--work-branch ... --worktree` ไม่ให้ไฟล์ทับกัน *(หากเป็น Swarm ใหญ่ 3+ writers จะขออนุญาต Human ก่อน)*
+   - PM ประเมินก่อนเสมอว่า **ใช้ `coder` 1 ตัวพอหรือไม่** — ถ้าพอก็ใช้แค่ 1 ตัวเพื่อไม่แตก agent เกินจำเป็น; ถ้างานแยกเป็นส่วนอิสระที่ทำขนานแล้วเร็วขึ้นจริง **PM สั่งเปิดทำแบบขนาน/Swarm ได้ทันทีโดยไม่ต้องหยุดรอคำตอบ** (แยก `--instance` + `--work-branch ... --worktree` และแบ่ง File Ownership ไม่ให้ทับกัน พร้อมสรุปแจ้ง Human ทางแชทควบคู่ไปด้วย)
    - **ทำงานแบบ Pipeline ต่อเนื่อง:** พอ Feature A เสร็จ PM สั่ง **`reviewer` + `tester` ตรวจขนานพร้อมกันทันที** (ไม่รอ Feature B) และเมื่อผ่านแล้วส่ง **`documenter` บันทึกลง Vault แบบ async** ระหว่างที่งานอื่นเดินต่อ (จำกัดให้มี `documenter` เขียน `log.md` ทีละ 1 ตัว)
    - หลัง `reviewer`/`tester` ตรวจผ่านและ merge รวมงานแล้ว ปิด worktree ได้ทันทีผ่าน `ht worktree cleanup` (และ `ht stop` จะช่วยเก็บกวาด worktree ที่สะอาด/merge แล้วให้อัตโนมัติโดยไม่ลบงานที่ยังมีไฟล์ค้างหรือยังไม่ merge)
 
