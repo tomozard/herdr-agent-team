@@ -802,6 +802,8 @@ esac
             core.validate_vault_write_scope(str(vault_dir), "../escape.md")
         with self.assertRaises(ValueError):
             core.validate_vault_write_scope(str(vault_dir), "notes/bad.py")
+        with self.assertRaises(ValueError):
+            core.validate_vault_write_scope(str(vault_dir), "stray-root-note.md", str(vault_dir / "log.md"))
 
     def test_spawn_vault_read_and_write_enforcement(self) -> None:
         env = self._env()
@@ -1347,6 +1349,144 @@ esac
             self.assertFalse(Path(wt_auth).exists())
             self.assertFalse(Path(wt_ui).exists())
             self.assertEqual(core.load_tracked_worktrees(), {})
+
+    def test_okf_vault_lint_archive_recall_and_proactive_digest(self) -> None:
+        env = self._env()
+        vault_dir = self.tmp_path / "vault"
+        core.init_vault(str(vault_dir))
+        proj_notes = vault_dir / "projects" / "demo_app"
+        proj_notes.mkdir(parents=True)
+        (proj_notes / "index.md").write_text("# Demo App Index\nOverview\n", encoding="utf-8")
+        (proj_notes / "plan.md").write_text(
+            "---\ntype: project-note\nproject: demo_app\ndate: 2026-12-08\nstatus: draft\n---\n\n# Plan\n- [ ] Finish payment callback\n",
+            encoding="utf-8",
+        )
+        # Missing frontmatter file should fail `ht vault lint`
+        (proj_notes / "broken.md").write_text("# No frontmatter\n", encoding="utf-8")
+
+        # Out-of-order + duplicate dates + old entries in log.md
+        (vault_dir / "log.md").write_text(
+            "# Update Log\n\n"
+            "## 2026-12-08\n"
+            "### [demo_app](projects/demo_app)\n"
+            "- **Task:** Payment setup\n"
+            "- **Verdict:** draft only; awaiting confirmation.\n\n"
+            "## 2026-08-10\n"
+            "- Older aug item 1\n\n"
+            "## 2026-10-05\n"
+            "- Oct item out of order\n\n"
+            "## 2026-08-10\n"
+            "- Older aug item 2\n",
+            encoding="utf-8",
+        )
+
+        # 1. Lint detects broken concept note + out-of-order log.md
+        lint_bad = subprocess.run(
+            [str(BIN / "ht"), "vault", "lint", "--vault-path", str(vault_dir), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(lint_bad.returncode, 1)
+        lint_data = json.loads(lint_bad.stdout)
+        self.assertFalse(lint_data["ok"])
+        self.assertTrue(any("broken.md" in e for e in lint_data["errors"]))
+        self.assertTrue(any("newest-first" in e for e in lint_data["errors"]))
+
+        # Fix broken note and run `ht vault archive --apply`
+        (proj_notes / "broken.md").unlink()
+        arch_dry = subprocess.run(
+            [str(BIN / "ht"), "vault", "archive", "--vault-path", str(vault_dir), "--keep-days", "30"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue(json.loads(arch_dry.stdout)["dry_run"])
+        self.assertFalse((vault_dir / "logs" / "archive" / "2026-08.md").exists())
+
+        arch_apply = subprocess.run(
+            [str(BIN / "ht"), "vault", "archive", "--vault-path", str(vault_dir), "--keep-days", "30", "--apply"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        arch_res = json.loads(arch_apply.stdout)
+        self.assertEqual(arch_res["kept_dates"], 1)
+        self.assertEqual(arch_res["archived_dates"], 2)
+        aug_arch = (vault_dir / "logs" / "archive" / "2026-08.md").read_text(encoding="utf-8")
+        self.assertIn("type: activity-log-archive", aug_arch)
+        self.assertIn("Older aug item 1", aug_arch)
+        self.assertIn("Older aug item 2", aug_arch)
+
+        # Now `ht vault lint` passes cleanly!
+        lint_ok = subprocess.run(
+            [str(BIN / "ht"), "vault", "lint", "--vault-path", str(vault_dir), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue(json.loads(lint_ok.stdout)["ok"])
+
+        # 2. `ht vault recall` & `hteam-open-project` auto-recall + `--initial-task`
+        recall = subprocess.run(
+            [str(BIN / "ht"), "vault", "recall", "demo_app", "--vault-path", str(vault_dir), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rec_data = json.loads(recall.stdout)
+        self.assertEqual(rec_data["index_file"], "projects/demo_app/index.md")
+        self.assertTrue(rec_data["open_items"])
+        self.assertTrue(rec_data["recent_logs"])
+
+        pm_open = subprocess.run(
+            [
+                str(BIN / "hteam-open-project"),
+                "demo_app",
+                "--controller",
+                "t10",
+                "--mode",
+                "fix",
+                "--vault-path",
+                str(vault_dir),
+                "--initial-task",
+                "Finish payment callback",
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pm_joined = " ".join(json.loads(pm_open.stdout)["argv"])
+        self.assertIn("Auto-recalled Project Memory", pm_joined)
+        self.assertIn("Finish payment callback", pm_joined)
+
+        # 3. `ht digest` and `ht --dry-run` include Proactive Startup Digest for pending tasks
+        dig = subprocess.run(
+            [str(BIN / "ht"), "digest", "--vault-path", str(vault_dir), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dig_data = json.loads(dig.stdout)
+        self.assertTrue(any(it["project"] == "demo_app" for it in dig_data["pending_items"]))
+
+        start_dry = subprocess.run(
+            [str(BIN / "ht"), "--vault-path", str(vault_dir), "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        orch_joined = " ".join(json.loads(start_dry.stdout)["argv"])
+        self.assertIn("Proactive Startup Digest", orch_joined)
+        self.assertIn("demo_app", orch_joined)
 
 
 if __name__ == "__main__":

@@ -49,11 +49,18 @@ herdr plugin install tomozard/herdr-agent-team -y
 # สร้าง symlink ~/.local/bin/ht (ทำครั้งเดียว)
 ./bin/ht install
 
-# ตั้งค่าและสร้างโฟลเดอร์ Vault + log.md เริ่มต้น และค้นหาข้อมูล
+# จัดการ OKF Vault, ดึงความทรงจำ, และจัดเก็บ Log รายเดือน
 ht vault init
 ht vault status
 ht vault list
 ht vault search "auth"
+ht vault recall <project-slug>
+ht vault lint
+ht vault archive          # preview แผนแยก log เก่าลง logs/archive/YYYY-MM.md
+ht vault archive --apply  # ย้ายจริงโดยเก็บข้อมูลครบและเรียง OKF newest-first
+
+# สรุปงานค้างและสถานะ Vault ล่าสุด (Orchestrator ใช้ชุดนี้ทักทายเชิงรุกตอนเปิด `ht`)
+ht digest
 
 # ลงทะเบียนโปรเจกต์เข้า workspace-registry.yaml หรือสแกนจาก workspace_root
 ht projects scan

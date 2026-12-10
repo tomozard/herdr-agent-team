@@ -524,6 +524,36 @@ def build_orchestrator_brief(
     host_label = "Herdr TUI (herdr)" if transport == "tui" else "Herdr App (herdr-core)"
     if not vault_path or not activity_log:
         vault_path, activity_log = core.resolve_vault_paths(cfg)
+    digest = core.collect_startup_digest(projects, vault_path, activity_log)
+
+    wt_lines = "\n".join(
+        f"- [worktree] {w['project']} ({w['branch']}"
+        + (f", instance={w['instance']}" if w.get("instance") else "")
+        + f", dirty={w['dirty']}): {w['path']}"
+        for w in (digest.get("worktrees") or [])
+    )
+    pending_lines = "\n".join(
+        f"- [{item['project']}] ({item.get('date') or 'open'}, {item['reason']}, suggested mode={item['suggested_mode']}): {item['summary']}"
+        for item in (digest.get("pending_items") or [])
+    )
+    vh = digest.get("vault_health") or {}
+    vh_warns = vh.get("warnings") or []
+    vh_note = ""
+    if vh.get("errors_count") or vh_warns:
+        vh_note = (
+            f"- Vault OKF health: errors={vh.get('errors_count', 0)}, "
+            f"log_lines={vh.get('stats', {}).get('log_lines', 0)}"
+            + (f" — {'; '.join(vh_warns[:2])}" if vh_warns else "")
+        )
+    digest_block = ""
+    if wt_lines or pending_lines or vh_note:
+        digest_block = (
+            "Proactive Startup Digest (pre-collected from active Swarm worktrees & recent Vault/log.md):\n"
+            + (f"{wt_lines}\n" if wt_lines else "")
+            + (f"{pending_lines}\n" if pending_lines else "")
+            + (f"{vh_note}\n" if vh_note else "")
+            + "\n"
+        )
 
     return (
         f"You are the global Orchestrator in {host_label}.\n"
@@ -536,6 +566,7 @@ def build_orchestrator_brief(
         f"- Vault activity log (Documenter writes only): {activity_log}\n"
         f"- Blocked models: {cfg.get('blocked_models') or []}\n"
         f"- Blocked providers: {cfg.get('blocked_providers') or []}\n\n"
+        f"{digest_block}"
         f"Registered projects ({len(projects)}) from {registry_path}:\n"
         f"{proj_lines}\n\n"
         f"Available project modes (ask the Human which mode when opening a project, unless already specified):\n"
@@ -544,12 +575,14 @@ def build_orchestrator_brief(
         f"- quick:     direct small tweak via coder, no reviewer or tester needed\n"
         f"- fix:       bugfix + independent reviewer check on diff (no full test loop)\n"
         f"- implement: full loop team (sa, coder, reviewer, tester, documenter)\n\n"
-        f"Startup step:\n"
-        f"Greet the Human in Thai, list the {len(projects)} registered projects above clearly, and ask which project and mode (explore / quick / fix / implement / auto) to open.\n"
+        f"Startup step (be PROACTIVE, not passive):\n"
+        f"Greet the Human in Thai.\n"
+        f"If the Proactive Startup Digest above shows active worktrees or pending/open tasks, highlight the top pending items FIRST with their project slug and suggested mode, and proactively ask whether to jump straight into one of them right now (or show Vault health cleanup suggestion if needed), alongside the {len(projects)} registered projects.\n"
+        f"If there are no pending items, list the {len(projects)} registered projects clearly and ask which project and mode (explore / quick / fix / implement / auto) to open.\n"
         f"If no projects are registered yet or the Human asks to register a project, run:\n"
         f"  {core.ROOT_DIR / 'bin' / 'ht'} projects add <path> --name <name> --registry \"{registry_path}\"  (or `projects scan --all`)\n"
-        f"When the Human picks a project and mode, run ONE command:\n"
-        f"  {open_proj_bin} <slug> --controller \"{controller_var}\" --transport {transport} --registry \"{registry_path}\" --vault-path \"{vault_path}\" --activity-log \"{activity_log}\" --mode <explore|quick|fix|implement|auto>"
+        f"When the Human picks a project (or a pending item from the digest) and mode, run ONE command:\n"
+        f"  {open_proj_bin} <slug> --controller \"{controller_var}\" --transport {transport} --registry \"{registry_path}\" --vault-path \"{vault_path}\" --activity-log \"{activity_log}\" --mode <explore|quick|fix|implement|auto> [--initial-task \"<selected pending task>\"]"
         + (f" --runtime {mgr_runtime}" if mgr_runtime and mgr_runtime != "ask" else "")
         + (f" --model {mgr_model}" if mgr_model else "")
         + "\nAfter PM responds [ACK], tell the Human in Thai to continue in the `pm-<slug>` tab.\n"
@@ -949,6 +982,48 @@ def cmd_vault(args: argparse.Namespace, cfg: dict) -> int:
                 loc = f"{h['file']}:{h['line']}" if h["line"] else h["file"]
                 print(f"{loc}  {h['snippet']}")
         return 0
+    if action == "lint":
+        report = core.lint_vault(vault_path, activity_log, max_log_lines=getattr(args, "max_log_lines", 500))
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            stats = report.get("stats") or {}
+            print(f"OKF Vault Lint: {'OK' if report['ok'] else 'ERRORS FOUND'} (concepts={stats.get('concept_files', 0)}, log_lines={stats.get('log_lines', 0)}, stray_root={stats.get('stray_root_files', 0)})")
+            for err in report.get("errors") or []:
+                print(f"  [ERROR] {err}")
+            for warn in report.get("warnings") or []:
+                print(f"  [WARN]  {warn}")
+        return 0 if report["ok"] else 1
+    if action == "archive":
+        dry = not bool(getattr(args, "apply", False))
+        res = core.archive_vault_log(vault_path, activity_log, keep_days=getattr(args, "keep_days", 30), dry_run=dry)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if action == "recall":
+        target = (getattr(args, "query", "") or "").strip()
+        if not target:
+            print("ht: vault recall requires a project slug (e.g. `ht vault recall my-project`)", file=sys.stderr)
+            return 2
+        mem = core.recall_project_memory(vault_path, activity_log, project_slug=target, max_entries=getattr(args, "limit", 5))
+        if getattr(args, "json", False):
+            print(json.dumps(mem, indent=2, ensure_ascii=False))
+        else:
+            print(f"Vault Memory Recall: {target}")
+            if mem.get("index_file"):
+                print(f"  index: {mem['index_file']}")
+            if mem.get("open_items"):
+                print("  open/pending:")
+                for item in mem["open_items"]:
+                    print(f"    - {item}")
+            if mem.get("notes"):
+                print("  notes:")
+                for n in mem["notes"][:5]:
+                    print(f"    - {n['file']} ({n.get('type') or 'no-type'}, {n.get('date') or '-'})")
+            if mem.get("recent_logs"):
+                print("  recent logs:")
+                for lg in mem["recent_logs"]:
+                    print(f"    - [{lg['date']}] {lg.get('verdict') or lg.get('task') or lg['heading']}")
+        return 0
     payload = {
         "vault_path": vault_path,
         "vault_exists": os.path.isdir(vault_path),
@@ -1051,12 +1126,21 @@ def main() -> int:
     p_lock.add_argument("--model", help="Model to lock with --lock-role")
     p_lock.add_argument("--unlock-role", metavar="ROLE", help="Unlock ROLE")
 
-    p_vault = sub.add_parser("vault", help="Inspect, initialize, list, or search the Knowledge Vault")
-    p_vault.add_argument("vault_action", nargs="?", choices=["status", "init", "list", "search"], default="status", help="status, init, list, or search")
-    p_vault.add_argument("query", nargs="?", default="", help="Search query for `ht vault search <query>`")
+    p_vault = sub.add_parser("vault", help="Manage OKF Vault: status, init, list, search, lint, archive, or recall")
+    p_vault.add_argument(
+        "vault_action",
+        nargs="?",
+        choices=["status", "init", "list", "search", "lint", "archive", "recall"],
+        default="status",
+        help="status, init, list, search, lint, archive, or recall",
+    )
+    p_vault.add_argument("query", nargs="?", default="", help="Search query (`vault search <q>`) or project slug (`vault recall <slug>`)")
     p_vault.add_argument("--vault-path", default="", help="Vault root directory")
     p_vault.add_argument("--activity-log", default="", help="OKF activity log path")
-    p_vault.add_argument("--limit", type=int, default=30, help="Max entries/hits for list/search")
+    p_vault.add_argument("--limit", type=int, default=30, help="Max entries/hits for list/search/recall")
+    p_vault.add_argument("--keep-days", type=int, default=30, help="Days to retain in active log.md during `vault archive`")
+    p_vault.add_argument("--max-log-lines", type=int, default=500, help="Line warning threshold for `vault lint`")
+    p_vault.add_argument("--apply", action="store_true", help="Apply archival changes (default: dry-run preview)")
     p_vault.add_argument("--json", action="store_true", help="Output JSON")
 
     p_proj = sub.add_parser("projects", help="List, register, scan, or remove projects in workspace-registry.yaml")
@@ -1097,6 +1181,12 @@ def main() -> int:
     p_wt_clean.add_argument("--force", action="store_true", help="Force removal even if dirty or unmerged")
     p_wt_clean.add_argument("--json", action="store_true", help="Output JSON")
 
+    p_dig = sub.add_parser("digest", help="Show proactive pending work and Vault health summary")
+    p_dig.add_argument("--registry", default="", help="Path to workspace-registry.yaml")
+    p_dig.add_argument("--vault-path", default="", help="Vault root directory")
+    p_dig.add_argument("--activity-log", default="", help="OKF activity log path")
+    p_dig.add_argument("--json", action="store_true", help="Output JSON")
+
     argv = sys.argv[1:]
     if not argv or argv[0].startswith("-"):
         argv = ["start"] + argv
@@ -1116,6 +1206,22 @@ def main() -> int:
             return cmd_lock(args, cfg)
         if args.command == "vault":
             return cmd_vault(args, cfg)
+        if args.command == "digest":
+            ws_root = core.resolve_workspace_root(cfg)
+            reg_path = core.resolve_registry_path(cfg, getattr(args, "registry", ""), ws_root)
+            v_path, a_log = core.resolve_vault_paths(cfg, getattr(args, "vault_path", ""), getattr(args, "activity_log", ""), ws_root)
+            dig = core.collect_startup_digest(core.parse_workspace_registry(reg_path), v_path, a_log)
+            if getattr(args, "json", False):
+                print(json.dumps(dig, indent=2, ensure_ascii=False))
+            else:
+                print(f"Pending work ({len(dig['pending_items'])}) / Worktrees ({len(dig['worktrees'])}):")
+                for w in dig["worktrees"]:
+                    print(f"  [worktree] {w['project']} ({w['branch']}, dirty={w['dirty']}) {w['path']}")
+                for it in dig["pending_items"]:
+                    print(f"  [{it['project']}] ({it.get('date') or '-'}, {it['reason']}, mode={it['suggested_mode']}) {it['summary']}")
+                vh = dig["vault_health"]
+                print(f"Vault health: ok={vh['ok']} errors={vh['errors_count']} warnings={len(vh['warnings'])}")
+            return 0
         if args.command == "projects":
             return cmd_projects(args, cfg)
         if args.command == "register":

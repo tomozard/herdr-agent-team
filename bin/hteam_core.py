@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1130,9 +1131,244 @@ def validate_vault_write_scope(vault_path: str, scope: str, activity_log: str = 
         raise ValueError(f"Vault write scope must stay inside vault root ({vault}): {raw}") from exc
     if resolved == vault:
         raise ValueError("Vault write scope must target a specific note, log.md, or subdirectory inside vault")
+    if resolved.parent == vault:
+        allowed_root = {"log.md", "index.md", "AGENTS.md"}
+        if activity_log:
+            act_path = Path(activity_log).expanduser().resolve(strict=False)
+            if act_path.parent == vault:
+                allowed_root.add(act_path.name)
+        if resolved.name not in allowed_root:
+            raise ValueError(
+                f"Vault concept notes must live inside a category directory (e.g. projects/<slug>/, knowledge/, meetings/, logs/), not at vault root: {resolved.name}"
+            )
     if resolved.suffix and resolved.suffix.lower() not in (".md", ".markdown", ".txt"):
         raise ValueError(f"Vault write scope only permits Markdown/text files: {resolved}")
     return str(resolved)
+
+
+def _parse_yaml_frontmatter(text: str) -> tuple[dict[str, str], int, str]:
+    """Parse minimal YAML frontmatter from text; returns (fields, body_start_idx, error)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, 0, "missing YAML frontmatter"
+    try:
+        closing = lines.index("---", 1)
+    except ValueError:
+        return {}, 0, "unterminated YAML frontmatter"
+    fields: dict[str, str] = {}
+    for line in lines[1:closing]:
+        if ":" in line and not line.startswith(" ") and not line.startswith("-"):
+            k, v = line.split(":", 1)
+            fields[k.strip()] = v.strip().strip("\"'")
+    return fields, closing + 1, ""
+
+
+def _parse_iso_log_sections(lines: list[str]) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
+    """Split OKF log lines into (preamble, [(heading, body_lines)], invalid_headings)."""
+    preamble: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    invalid: list[str] = []
+    cur_heading = ""
+    cur_body: list[str] = []
+    for line in lines:
+        if line.startswith("## "):
+            if cur_heading:
+                sections.append((cur_heading, cur_body))
+            cur_heading = line[3:].strip()
+            cur_body = []
+            try:
+                date.fromisoformat(cur_heading)
+            except ValueError:
+                invalid.append(cur_heading)
+        elif cur_heading:
+            cur_body.append(line)
+        else:
+            preamble.append(line)
+    if cur_heading:
+        sections.append((cur_heading, cur_body))
+    return preamble, sections, invalid
+
+
+def lint_vault(vault_path: str, activity_log: str = "", max_log_lines: int = 500) -> dict[str, Any]:
+    """Validate OKF frontmatter/date-order contract and Vault directory hygiene."""
+    root = Path(os.path.abspath(os.path.expanduser(vault_path)))
+    if not root.is_dir():
+        return {"ok": False, "vault_path": str(root), "errors": [f"Vault directory missing: {root}"], "warnings": [], "stats": {}}
+
+    log_path = Path(os.path.abspath(os.path.expanduser(activity_log))) if activity_log else (root / "log.md")
+    skip = {".git", ".obsidian", ".trash", "node_modules", "__pycache__"}
+    errors: list[str] = []
+    warnings: list[str] = []
+    stray_root: list[str] = []
+    concept_count = 0
+    log_lines_count = 0
+
+    for cur_dir, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith(".") or Path(fname).suffix.lower() != ".md":
+                continue
+            fpath = Path(cur_dir) / fname
+            rel = str(fpath.relative_to(root))
+            try:
+                lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                errors.append(f"{rel}: unreadable ({exc})")
+                continue
+
+            if fpath.name == "index.md":
+                if lines and lines[0].strip() == "---":
+                    errors.append(f"{rel}: reserved index.md must not have YAML frontmatter")
+                continue
+
+            if fpath == log_path or fpath.name == "log.md":
+                log_lines_count = len(lines)
+                if lines and lines[0].strip() == "---":
+                    errors.append(f"{rel}: reserved log.md must not have YAML frontmatter")
+                _, sections, invalid = _parse_iso_log_sections(lines)
+                for bad in invalid:
+                    errors.append(f"{rel}: log date heading must use YYYY-MM-DD (got '{bad}')")
+                valid_dates = [h for h, _ in sections if h not in invalid]
+                if not sections and any(l.strip() for l in lines):
+                    errors.append(f"{rel}: log.md must contain at least one ## YYYY-MM-DD heading")
+                if valid_dates != sorted(valid_dates, reverse=True):
+                    errors.append(f"{rel}: log date headings are not strictly newest-first")
+                if len(valid_dates) != len(set(valid_dates)):
+                    warnings.append(f"{rel}: contains duplicate ## YYYY-MM-DD headings ({len(valid_dates) - len(set(valid_dates))} duplicates)")
+                if log_lines_count > max_log_lines:
+                    warnings.append(f"{rel}: {log_lines_count} lines exceeds {max_log_lines} (recommend `ht vault archive --apply`)")
+                continue
+
+            if fpath.name in {"AGENTS.md", "README.md"}:
+                continue
+
+            concept_count += 1
+            if fpath.parent == root:
+                stray_root.append(rel)
+            fields, _, err = _parse_yaml_frontmatter("\n".join(lines))
+            if err:
+                errors.append(f"{rel}: {err}")
+            elif not (fields.get("type") or "").strip():
+                errors.append(f"{rel}: frontmatter `type:` is missing or empty")
+
+    if stray_root:
+        warnings.append(f"Concept files at vault root should move into projects/<slug>/ or knowledge/: {', '.join(stray_root[:8])}")
+    for legacy in ("daily", "notes"):
+        if (root / legacy).is_dir():
+            warnings.append(f"Legacy directory '{legacy}/' present; prefer projects/<slug>/, logs/, meetings/, knowledge/")
+
+    return {
+        "ok": len(errors) == 0,
+        "vault_path": str(root),
+        "errors": errors,
+        "warnings": warnings,
+        "stats": {
+            "concept_files": concept_count,
+            "log_lines": log_lines_count,
+            "stray_root_files": len(stray_root),
+        },
+    }
+
+
+def _merge_date_sections(sections: list[tuple[str, list[str]]]) -> list[tuple[str, list[str]]]:
+    merged: dict[str, list[str]] = {}
+    for d_str, body in sections:
+        cleaned = list(body)
+        while cleaned and not cleaned[0].strip():
+            cleaned.pop(0)
+        while cleaned and not cleaned[-1].strip():
+            cleaned.pop()
+        if d_str not in merged:
+            merged[d_str] = cleaned
+        elif cleaned:
+            if merged[d_str]:
+                merged[d_str].append("")
+            merged[d_str].extend(cleaned)
+    return sorted(merged.items(), key=lambda kv: kv[0], reverse=True)
+
+
+def archive_vault_log(
+    vault_path: str,
+    activity_log: str = "",
+    keep_days: int = 30,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Rotate older OKF log.md entries into monthly logs/archive/YYYY-MM.md files cleanly."""
+    root = _resolve_vault_root(vault_path)
+    log_path = Path(os.path.abspath(os.path.expanduser(activity_log))) if activity_log else (root / "log.md")
+    if not log_path.is_file():
+        return {"log_path": str(log_path), "dry_run": dry_run, "kept_dates": 0, "archived_dates": 0, "archives": []}
+
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    _, raw_sections, invalid = _parse_iso_log_sections(lines)
+    if invalid:
+        raise ValueError(f"Cannot archive {log_path}: non-ISO ## headings present ({', '.join(invalid[:3])})")
+    if not raw_sections:
+        return {"log_path": str(log_path), "dry_run": dry_run, "kept_dates": 0, "archived_dates": 0, "archives": []}
+
+    merged = _merge_date_sections(raw_sections)
+    newest_dt = date.fromisoformat(merged[0][0])
+    cutoff_str = (newest_dt - timedelta(days=max(0, keep_days))).isoformat()
+
+    kept = [(d, b) for d, b in merged if d >= cutoff_str]
+    older = [(d, b) for d, b in merged if d < cutoff_str]
+    if not kept and merged:
+        newest_month = merged[0][0][:7]
+        kept = [(d, b) for d, b in merged if d[:7] == newest_month]
+        older = [(d, b) for d, b in merged if d[:7] != newest_month]
+
+    by_month: dict[str, list[tuple[str, list[str]]]] = {}
+    for d, b in older:
+        by_month.setdefault(d[:7], []).append((d, b))
+
+    archive_summaries: list[dict[str, Any]] = []
+    archive_dir = root / "logs" / "archive"
+    for ym, month_sections in sorted(by_month.items(), reverse=True):
+        target = archive_dir / f"{ym}.md"
+        combined_sections = list(month_sections)
+        if target.is_file():
+            ex_text = target.read_text(encoding="utf-8", errors="replace")
+            _, ex_body_start, _ = _parse_yaml_frontmatter(ex_text)
+            _, ex_sections, _ = _parse_iso_log_sections(ex_text.splitlines()[ex_body_start:])
+            combined_sections.extend(ex_sections)
+        merged_month = _merge_date_sections(combined_sections)
+        archive_summaries.append({"file": str(target), "period": ym, "dates": len(merged_month)})
+        if not dry_run:
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            out_lines = [
+                "---",
+                "type: activity-log-archive",
+                f"period: {ym}",
+                "source: log.md",
+                "---",
+                "",
+                f"# Update Log Archive — {ym}",
+                "",
+            ]
+            for d_str, body in merged_month:
+                out_lines.append(f"## {d_str}")
+                out_lines.extend([""] + body if body else [])
+                out_lines.append("")
+            target.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+
+    if not dry_run:
+        log_out = ["# Update Log", ""]
+        if archive_summaries or archive_dir.is_dir():
+            log_out.extend(["> Older entries archived under `logs/archive/YYYY-MM.md`.", ""])
+        for d_str, body in kept:
+            log_out.append(f"## {d_str}")
+            log_out.extend([""] + body if body else [])
+            log_out.append("")
+        log_path.write_text("\n".join(log_out).rstrip() + "\n", encoding="utf-8")
+
+    return {
+        "log_path": str(log_path),
+        "dry_run": dry_run,
+        "before_lines": len(lines),
+        "kept_dates": len(kept),
+        "archived_dates": len(older),
+        "archives": archive_summaries,
+    }
 
 
 def init_vault(vault_path: str, activity_log: str = "") -> dict[str, str]:
@@ -1184,7 +1420,7 @@ def describe_vault_layout(vault_path: str, max_entries: int = 30) -> list[str]:
 
 
 def search_vault(vault_path: str, query: str, max_hits: int = 30) -> list[dict[str, Any]]:
-    """Search filenames, headings, frontmatter, and text across Markdown/text notes in vault_path."""
+    """Search filenames, headings, frontmatter, and text across Markdown/text notes, prioritizing concept notes over logs."""
     root = Path(os.path.abspath(os.path.expanduser(vault_path)))
     if not root.is_dir():
         return []
@@ -1193,7 +1429,8 @@ def search_vault(vault_path: str, query: str, max_hits: int = 30) -> list[dict[s
         return []
     skip = {".git", ".obsidian", ".trash", "node_modules", "__pycache__"}
     allowed_ext = {".md", ".markdown", ".txt", ".yaml", ".yml"}
-    hits: list[dict[str, Any]] = []
+    concept_hits: list[dict[str, Any]] = []
+    log_hits: list[dict[str, Any]] = []
     for cur_dir, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
         for fname in sorted(filenames):
@@ -1203,15 +1440,17 @@ def search_vault(vault_path: str, query: str, max_hits: int = 30) -> list[dict[s
             if fpath.suffix.lower() not in allowed_ext:
                 continue
             rel = str(fpath.relative_to(root))
+            is_log_file = fname == "log.md" or rel.startswith("logs/")
+            bucket = log_hits if is_log_file else concept_hits
+            if len(concept_hits) >= max_hits and is_log_file:
+                continue
             if needle in rel.lower():
-                hits.append({"file": rel, "path": str(fpath), "line": 0, "snippet": f"[path match] {rel}"})
-                if len(hits) >= max_hits:
-                    return hits
+                bucket.append({"file": rel, "path": str(fpath), "line": 0, "snippet": f"[path match] {rel}"})
             try:
                 with fpath.open("r", encoding="utf-8", errors="ignore") as handle:
                     for lineno, line in enumerate(handle, start=1):
                         if needle in line.lower():
-                            hits.append(
+                            bucket.append(
                                 {
                                     "file": rel,
                                     "path": str(fpath),
@@ -1219,11 +1458,317 @@ def search_vault(vault_path: str, query: str, max_hits: int = 30) -> list[dict[s
                                     "snippet": line.strip()[:180],
                                 }
                             )
-                            if len(hits) >= max_hits:
-                                return hits
+                            if len(bucket) >= max_hits:
+                                break
             except OSError:
                 continue
-    return hits
+    return (concept_hits + log_hits)[:max_hits]
+
+
+def _slug_aliases(slug: str, name: str = "") -> list[str]:
+    raw = [slug, name]
+    aliases: list[str] = []
+    for item in raw:
+        val = (item or "").strip().lower()
+        if not val:
+            continue
+        for cand in (val, val.replace("_", "-"), val.replace("-", "_")):
+            if len(cand) >= 2 and cand not in aliases:
+                aliases.append(cand)
+    return aliases
+
+
+def _pending_reason(text: str) -> str:
+    low = (text or "").lower()
+    markers = (
+        ("draft", "draft"),
+        ("awaiting", "awaiting confirmation"),
+        ("unanswered", "open questions unanswered"),
+        ("open items", "open items remain"),
+        ("follow-up", "follow-up pending"),
+        ("not pushed", "local commits not pushed"),
+        ("still a draft", "draft MR/PR"),
+        ("open and", "open MR/PR"),
+        ("pending", "pending"),
+        ("todo", "todo"),
+        ("- [ ]", "unchecked TODO"),
+    )
+    hits = [label for tok, label in markers if tok in low]
+    return ", ".join(hits[:2])
+
+
+def _extract_log_entries(
+    log_file: Path,
+    aliases: list[str] | None = None,
+    max_entries: int = 5,
+    max_scan_lines: int = 0,
+) -> list[dict[str, str]]:
+    if not log_file.is_file():
+        return []
+    try:
+        lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    if max_scan_lines > 0:
+        lines = lines[:max_scan_lines]
+
+    entries: list[dict[str, str]] = []
+    cur_date = ""
+    cur_heading = ""
+    cur_lines: list[str] = []
+
+    def _flush() -> None:
+        if not cur_heading:
+            return
+        body = "\n".join(cur_lines)
+        hay = f"{cur_heading}\n{body}".lower()
+        if aliases and not any(a in hay for a in aliases):
+            return
+        fields: dict[str, str] = {}
+        for ln in cur_lines:
+            m = re.match(r"^\s*-\s*\*\*(Task|Verdict|Branches/commits|Files)\*\*:?\s*(.+)$", ln, re.I)
+            if not m:
+                m = re.match(r"^\s*-\s*\*\*(Task|Verdict|Branches/commits|Files):\*\*\s*(.+)$", ln, re.I)
+            if m:
+                fields[m.group(1).lower()] = m.group(2).strip()
+        summary = fields.get("verdict") or fields.get("task") or (cur_lines[0].strip() if cur_lines else cur_heading)
+        entries.append(
+            {
+                "date": cur_date,
+                "heading": cur_heading,
+                "task": fields.get("task", "")[:220],
+                "verdict": fields.get("verdict", "")[:220],
+                "branches": fields.get("branches/commits", "")[:160],
+                "files": fields.get("files", "")[:180],
+                "pending": _pending_reason(f"{cur_heading}\n{summary}\n{fields.get('task', '')}\n{fields.get('verdict', '')}"),
+                "source": log_file.name,
+            }
+        )
+
+    for ln in lines:
+        if ln.startswith("## "):
+            _flush()
+            cur_heading = ""
+            cur_lines = []
+            cur_date = ln[3:].strip()
+            if len(entries) >= max_entries:
+                break
+        elif ln.startswith("### "):
+            _flush()
+            if len(entries) >= max_entries:
+                cur_heading = ""
+                break
+            cur_heading = ln[4:].strip()
+            cur_lines = []
+        elif cur_heading:
+            cur_lines.append(ln)
+    if len(entries) < max_entries:
+        _flush()
+    return entries[:max_entries]
+
+
+def _scan_note_metadata(fpath: Path, rel: str) -> dict[str, Any]:
+    try:
+        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    fields, body_start, _ = _parse_yaml_frontmatter("\n".join(lines[:40]))
+    todos = [ln.strip()[6:].strip()[:120] for ln in lines[body_start : body_start + 120] if ln.strip().startswith("- [ ]")][:5]
+    title = fields.get("title", "")
+    if not title:
+        for ln in lines[body_start : body_start + 15]:
+            if ln.startswith("# "):
+                title = ln[2:].strip()
+                break
+    return {
+        "file": rel,
+        "type": fields.get("type", ""),
+        "project": fields.get("project", ""),
+        "date": fields.get("date", ""),
+        "status": fields.get("status", ""),
+        "title": title,
+        "todos": todos,
+    }
+
+
+def recall_project_memory(
+    vault_path: str,
+    activity_log: str = "",
+    project_slug: str = "",
+    project_name: str = "",
+    max_entries: int = 5,
+) -> dict[str, Any]:
+    """Recall structured OKF notes, index.md, open TODOs, and newest log entries for a project."""
+    root = Path(os.path.abspath(os.path.expanduser(vault_path)))
+    log_path = Path(os.path.abspath(os.path.expanduser(activity_log))) if activity_log else (root / "log.md")
+    if not root.is_dir():
+        return {"project": project_slug, "vault_exists": False, "index_file": "", "notes": [], "knowledge": [], "recent_logs": [], "open_items": []}
+
+    aliases = _slug_aliases(project_slug, project_name)
+    skip = {".git", ".obsidian", ".trash", "node_modules", "__pycache__"}
+    notes: list[dict[str, Any]] = []
+    knowledge: list[dict[str, Any]] = []
+    index_file = ""
+
+    for cur_dir, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith(".") or Path(fname).suffix.lower() != ".md":
+                continue
+            fpath = Path(cur_dir) / fname
+            if fpath == log_path or fname in {"log.md", "AGENTS.md", "README.md"}:
+                continue
+            rel = str(fpath.relative_to(root))
+            if rel.startswith("logs/"):
+                continue
+            meta = _scan_note_metadata(fpath, rel)
+            if not meta:
+                continue
+            proj_field = (meta.get("project") or "").lower()
+            hay = f"{rel.lower()} {proj_field} {(meta.get('title') or '').lower()}"
+            matched = any(a in hay for a in aliases) if aliases else False
+            if not matched:
+                continue
+            if rel.startswith("knowledge/"):
+                knowledge.append(meta)
+            else:
+                if fname == "index.md" and not index_file:
+                    index_file = rel
+                notes.append(meta)
+
+    notes.sort(key=lambda n: (0 if n["file"].endswith("/index.md") else 1, -(len(n.get("date") or "")), n.get("date") or ""), reverse=False)
+    recent_logs = _extract_log_entries(log_path, aliases=aliases, max_entries=max_entries)
+    if len(recent_logs) < max_entries and (root / "logs" / "archive").is_dir():
+        for arch in sorted((root / "logs" / "archive").glob("*.md"), reverse=True):
+            need = max_entries - len(recent_logs)
+            if need <= 0:
+                break
+            recent_logs.extend(_extract_log_entries(arch, aliases=aliases, max_entries=need))
+
+    open_items: list[str] = []
+    for n in notes:
+        if "draft" in (n.get("status") or "").lower():
+            open_items.append(f"draft note `{n['file']}` ({n.get('status')})")
+        for td in n.get("todos") or []:
+            open_items.append(f"TODO in `{n['file']}`: {td}")
+    for entry in recent_logs:
+        if entry.get("pending"):
+            open_items.append(f"[{entry['date']}] {entry['pending']}: {entry.get('verdict') or entry.get('task') or entry['heading']}")
+
+    return {
+        "project": project_slug,
+        "vault_exists": True,
+        "index_file": index_file,
+        "notes": notes[:10],
+        "knowledge": knowledge[:5],
+        "recent_logs": recent_logs,
+        "open_items": open_items[:8],
+    }
+
+
+def _match_project_for_text(text: str, projects: list[dict[str, str]]) -> dict[str, str] | None:
+    low = (text or "").lower()
+    for p in projects:
+        for alias in _slug_aliases(p.get("slug", ""), p.get("name", "")):
+            if alias in low:
+                return p
+    return None
+
+
+def collect_startup_digest(
+    projects: list[dict[str, str]],
+    vault_path: str,
+    activity_log: str = "",
+    max_items: int = 6,
+) -> dict[str, Any]:
+    """Collect active Swarm worktrees, recent pending Vault tasks, and Vault health for proactive Orchestrator startup."""
+    worktrees: list[dict[str, str]] = []
+    for wt_path, meta in load_tracked_worktrees().items():
+        if not os.path.isdir(wt_path):
+            continue
+        dirty = bool(_git_run(["status", "--porcelain"], cwd=wt_path).stdout.strip())
+        worktrees.append(
+            {
+                "project": (meta or {}).get("project", ""),
+                "branch": (meta or {}).get("branch", ""),
+                "instance": (meta or {}).get("instance", ""),
+                "path": wt_path,
+                "dirty": "yes" if dirty else "no",
+            }
+        )
+
+    pending_items: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    root = Path(os.path.abspath(os.path.expanduser(vault_path)))
+    log_path = Path(os.path.abspath(os.path.expanduser(activity_log))) if activity_log else (root / "log.md")
+
+    for entry in _extract_log_entries(log_path, aliases=None, max_entries=16, max_scan_lines=450):
+        if not entry.get("pending"):
+            continue
+        proj = _match_project_for_text(f"{entry['heading']} {entry.get('files', '')}", projects)
+        slug = proj["slug"] if proj else entry["heading"].split("]")[0].lstrip("[")
+        summary = entry.get("verdict") or entry.get("task") or entry["heading"]
+        key = (slug, summary[:60])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        pending_items.append(
+            {
+                "project": slug,
+                "registered": "yes" if proj else "no",
+                "date": entry["date"],
+                "reason": entry["pending"],
+                "summary": summary[:180],
+                "suggested_mode": "implement" if "draft" in entry["pending"] else "fix",
+                "source": "log.md",
+            }
+        )
+        if len(pending_items) >= max_items:
+            break
+
+    if len(pending_items) < max_items and (root / "projects").is_dir():
+        proj_files = sorted((root / "projects").rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for fpath in proj_files[:30]:
+            rel = str(fpath.relative_to(root))
+            meta = _scan_note_metadata(fpath, rel)
+            if not meta:
+                continue
+            has_draft = "draft" in (meta.get("status") or "").lower()
+            todos = meta.get("todos") or []
+            if not has_draft and not todos:
+                continue
+            proj = _match_project_for_text(f"{rel} {meta.get('project', '')} {meta.get('title', '')}", projects)
+            slug = proj["slug"] if proj else (meta.get("project") or rel.split("/")[1] if "/" in rel else rel)
+            summary = f"{meta.get('title') or rel}" + (f" (TODO: {todos[0]})" if todos else f" ({meta.get('status')})")
+            key = (slug, summary[:60])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pending_items.append(
+                {
+                    "project": slug,
+                    "registered": "yes" if proj else "no",
+                    "date": meta.get("date", ""),
+                    "reason": "unchecked TODO" if todos else "draft",
+                    "summary": summary[:180],
+                    "suggested_mode": "fix" if todos else "implement",
+                    "source": rel,
+                }
+            )
+            if len(pending_items) >= max_items:
+                break
+
+    vault_health = lint_vault(vault_path, activity_log) if root.is_dir() else {"ok": False, "errors": [], "warnings": ["Vault missing"], "stats": {}}
+    return {
+        "worktrees": worktrees,
+        "pending_items": pending_items,
+        "vault_health": {
+            "ok": vault_health.get("ok", False),
+            "errors_count": len(vault_health.get("errors") or []),
+            "warnings": (vault_health.get("warnings") or [])[:3],
+            "stats": vault_health.get("stats") or {},
+        },
+    }
 
 
 def record_tracked_space(space_id: str, space_name: str, kind: str, transport: str = "app") -> None:

@@ -21,6 +21,7 @@ def build_pm_brief(
     transport: str = "app",
     vault_path: str = "",
     activity_log: str = "",
+    initial_task: str = "",
 ) -> str:
     ht_bin = str(core.ROOT_DIR / "bin" / "ht")
     spawn_bin = str(core.ROOT_DIR / "bin" / "hteam-spawn")
@@ -36,6 +37,28 @@ def build_pm_brief(
         if vault_entries
         else "\n   - (vault directory not initialized or empty)"
     )
+    recalled = core.recall_project_memory(
+        vault_path,
+        activity_log,
+        project_slug=project["slug"],
+        project_name=project.get("name", ""),
+        max_entries=5,
+    )
+    recall_lines: list[str] = []
+    if recalled.get("index_file"):
+        recall_lines.append(f"   - Project index: `{recalled['index_file']}`")
+    for op in recalled.get("open_items") or []:
+        recall_lines.append(f"   - [OPEN/PENDING] {op}")
+    for note in (recalled.get("notes") or [])[:5]:
+        recall_lines.append(f"   - Note: `{note['file']}` (type={note.get('type') or '-'}, date={note.get('date') or '-'})")
+    for lg in (recalled.get("recent_logs") or [])[:4]:
+        recall_lines.append(f"   - Log [{lg['date']}]: {lg.get('verdict') or lg.get('task') or lg['heading']}")
+    recall_txt = (
+        "\n   " + "\n".join(line.lstrip() for line in recall_lines)
+        if recall_lines
+        else "\n   - (no prior project entries found in Vault)"
+    )
+    initial_task_line = f"- Selected startup task: {initial_task.strip()}\n" if initial_task and initial_task.strip() else ""
     ack_cmd = (
         f"herdr pane send-text {controller} \"[ACK] manager ready for {project['slug']}\" && herdr pane send-keys {controller} enter"
         if transport == "tui"
@@ -56,17 +79,20 @@ def build_pm_brief(
         f"- Status: {project['status']}\n"
         f"- Transport: {transport}\n"
         f"- Active Project Mode: `{active_mode}`\n"
+        f"{initial_task_line}"
         f"- Vault root (`HERDR_TEAM_VAULT_PATH`): `{vault_path}`\n"
         f"- Vault activity log (`HERDR_VAULT_LOG`, Documenter writes only): `{activity_log}`\n"
-        f"- Known Vault structure:{vault_layout_txt}\n\n"
+        f"- Known Vault structure:{vault_layout_txt}\n"
+        f"- Auto-recalled Project Memory (`ht vault recall {project['slug']}`):{recall_txt}\n\n"
         f"## PM Capabilities & Project Modes\n"
         f"1. **Check Git / UAT / PR / MR directly yourself:** You are authorized to run read-only `git status`, `git diff`, `git log`, `git show`, `git branch`, `git merge-base`, `git rev-list`, `git fetch origin`, `gh pr list|view|checks`, and `glab mr list|view` to verify whether work is merged to `uat` or `dev` — do NOT spawn a Coder or ask the Human repeatedly for merge status you can check directly.\n"
-        f"2. **Read & Search the Vault directly yourself (read-only):** You know where the Vault lives (`{vault_path}`) and its activity log (`{activity_log}`). You can read notes directly or search with:\n"
-        f"   - `{ht_bin} vault list` — view folders and files inside the Vault\n"
-        f"   - `{ht_bin} vault search \"<keyword>\"` — search notes, headings, frontmatter, and `log.md`\n"
-        f"   - Or read specific files directly (e.g. `{activity_log}`, `index.md`, or `{project['slug']}` notes). For deep multi-file investigation, you may also spawn `investigator` with `--knowledge-source vault --vault-read-scope <vault-subpath>`.\n"
-        f"3. **Save / Write to Vault (`documenter` only):** PM never edits files directly. To save notes or update `{activity_log}`, spawn `documenter`:\n"
-        f"   {spawn_bin} documenter <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode} --knowledge-source vault --vault-write-scope <vault-note-or-log.md>\n"
+        f"2. **Read, Recall & Lint the OKF Vault directly yourself (read-only):** You already received auto-recalled project memory above. You can also run:\n"
+        f"   - `{ht_bin} vault recall {project['slug']}` — pull project notes, `index.md`, open TODOs, and latest log entries\n"
+        f"   - `{ht_bin} vault search \"<keyword>\"` / `{ht_bin} vault list` — search Vault (concept notes ranked first) or list layout\n"
+        f"   - `{ht_bin} vault lint` — check OKF compliance & whether `log.md` needs archiving (`{ht_bin} vault archive`)\n"
+        f"   - For deep cross-file tracing, spawn `investigator` with `--knowledge-source vault --vault-read-scope <vault-subpath>`.\n"
+        f"3. **Save / Write to OKF Vault (`documenter` only):** PM never edits files directly. Always route writes into proper OKF directories (`projects/{project['slug']}/...`, `knowledge/<category>/...`, `meetings/...`, `logs/...`, or concise 3-5 line entry + link in `{activity_log}` — NEVER loose notes at Vault root):\n"
+        f"   {spawn_bin} documenter <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode} --knowledge-source vault --vault-write-scope <projects/{project['slug']}/note.md|log.md>\n"
         f"4. **Active mode (`{active_mode}`):** Follow this mode by default, and switch anytime if the Human asks:\n"
         f"   - `explore`: read-only (`investigator`, `researcher`, `sa`) — NO `coder`\n"
         f"   - `quick`: direct small tweak (`coder`, `refactor`, `documenter`) — NO reviewer or tester\n"
@@ -97,6 +123,7 @@ def main() -> int:
     parser.add_argument("--registry", help="Path to workspace-registry.yaml")
     parser.add_argument("--vault-path", default="", help="Vault root directory override")
     parser.add_argument("--activity-log", default="", help="OKF activity log path override")
+    parser.add_argument("--initial-task", default="", help="Initial pending task or focus selected at startup")
     parser.add_argument("--dry-run", action="store_true", help="Print JSON payload without launching Herdr")
     args = parser.parse_args()
 
@@ -141,6 +168,7 @@ def main() -> int:
         transport=transport,
         vault_path=vault_path,
         activity_log=activity_log,
+        initial_task=args.initial_task,
     )
     label = f"pm-{project['slug']}"
     agent_argv, extra_env = core.build_agent_argv(
