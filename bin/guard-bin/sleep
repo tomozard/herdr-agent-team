@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Anti-polling sleep guard for ht:
-# Blocks controller roles (pm/orchestrator) from running `sleep >= 1` polling loops,
-# enforcing event-driven waiting for push notifications (<hc> / hc send).
+# Allows controller roles (pm/orchestrator) a brief bounded startup liveness check
+# (default max 15s via HERDR_GUARD_MAX_SLEEP) but blocks longer sleeps (>15s) used
+# for result-polling loops.
 
 set -euo pipefail
 
@@ -15,25 +16,40 @@ guard_init_and_resolve sleep HERDR_REAL_SLEEP "$SELF_DIR" || rc=$?
 [ "$rc" -eq 0 ] || exit "$rc"
 REAL_SLEEP="$GUARD_REAL_BIN"
 ROLE="${HERDR_AGENT_ROLE:-unknown}"
+MAX_SLEEP="${HERDR_GUARD_MAX_SLEEP:-15}"
 
 if [ "$ROLE" = "pm" ] || [ "$ROLE" = "orchestrator" ]; then
-  is_subsecond=true
-  for arg in "$@"; do
-    case "$arg" in
-      -*) ;;
-      0|0.*|.*)
-        clean="${arg%s}"
-        case "$clean" in
-          *[!0-9.]*|"" ) is_subsecond=false ;;
-        esac
-        ;;
-      *)
-        is_subsecond=false
-        ;;
-    esac
-  done
-  if [ "$is_subsecond" != "true" ] || [ "$#" -eq 0 ]; then
-    echo "sleep: blocked by ht policy (role=$ROLE): never sleep or poll child panes/terminals; end your turn and wait for push notifications (<hc> / hc send)." >&2
+  exceeds=false
+  if [ "$#" -eq 0 ]; then
+    exceeds=true
+  else
+    exceeds="$(python3 - "$MAX_SLEEP" "$@" <<'PY'
+import sys
+try:
+    limit = float(sys.argv[1])
+except ValueError:
+    limit = 15.0
+mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+total = 0.0
+for arg in sys.argv[2:]:
+    if arg.startswith("-"):
+        continue
+    s = arg.strip().lower()
+    factor = 1.0
+    if s and s[-1] in mult:
+        factor = mult[s[-1]]
+        s = s[:-1]
+    try:
+        total += float(s) * factor
+    except ValueError:
+        print("true")
+        raise SystemExit(0)
+print("true" if total > limit else "false")
+PY
+)"
+  fi
+  if [ "$exceeds" = "true" ]; then
+    echo "sleep: blocked by ht policy (role=$ROLE): max ${MAX_SLEEP}s startup check only — once child is running, end your turn and wait for push notifications (<hc> / hc send) instead of polling." >&2
     exit 126
   fi
 fi

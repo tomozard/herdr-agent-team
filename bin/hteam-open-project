@@ -110,7 +110,7 @@ def build_pm_brief(
         f"   {spawn_bin} <role> <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode} [--instance <tag>] [--work-branch <branch> --worktree]\n"
         f"   - Configured role defaults (`ht config`): {role_summary}. Omit `--runtime`/`--model` so `hteam-spawn` uses these configured defaults automatically (never invent unverified `opencode/<model>` names).\n"
         f"   - For Swarm writers, always pass `--instance <tag> --work-branch <branch> --worktree`; keep worktrees during `reviewer`/`tester` checks, then run `{ht_bin} worktree cleanup` after merging verified branches.\n"
-        f"   - **NEVER run `sleep`, `while` loops, `hc wait`, `herdr pane wait-output`, or poll `hc read`/`hc get` repeatedly** while waiting for children! Summarize what is running in Thai and end your turn to receive Herdr push notifications (`<hc>` / `hc send`). Inspect with `hc read`/`hc get` once only on error/timeout or Human request.\n"
+        f"   - **Startup check (max 15s once) & Push-based waiting:** After spawning, you may run at most **one** brief check (`sleep <= 15` + `hc get`/`hc read --lines 20`) ONLY to confirm the worker started without an immediate crash/403 error (for parallel spawns, launch all first, then one `<=15s` check total). Once running normally, **NEVER sleep again or poll `hc read`/`hc get`/`hc wait` for results** — summarize in Thai and end your turn to wait for Herdr push notifications (`<hc>` / `hc send`).\n"
         f"7. Reply `[ACK]` to Orchestrator ({controller}) when ready (`{ack_cmd}`), then interact directly with the Human in Thai.\n"
     )
 

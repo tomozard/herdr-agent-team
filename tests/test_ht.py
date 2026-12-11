@@ -1088,14 +1088,14 @@ esac
         self.assertIn("turnaround time", pm_prompt)
         self.assertIn("worktree cleanup", pm_prompt)
         self.assertIn("without waiting for human approval", pm_prompt)
-        self.assertIn("never sleep or poll", pm_prompt)
+        self.assertIn("never sleep or poll for results", pm_prompt)
         self.assertIn("right-sized autonomous parallelism", joined.lower())
         self.assertIn("without waiting for approval", joined.lower())
         self.assertIn("never over-spawn", joined.lower())
         self.assertIn("pipeline without idle waits", joined.lower())
         self.assertIn("worktree cleanup", joined.lower())
         self.assertIn("configured role defaults", joined.lower())
-        self.assertIn("never run `sleep`", joined.lower())
+        self.assertIn("sleep <= 15", joined.lower())
 
     def test_decision_api_user_agent_and_http_error_message(self) -> None:
         import io
@@ -1501,13 +1501,20 @@ esac
         env_pm["HERDR_REAL_SLEEP"] = "/bin/sleep"
         env_pm["PATH"] = f"{guard_dir}:/bin:/usr/bin"
 
-        # Controller sleeping >= 1s is blocked with exit 126
-        blk = subprocess.run(["sleep", "5"], env=env_pm, capture_output=True, text=True, timeout=3)
+        # Default max is 15s: sleeping > 15s (e.g. 20s or 1m) is blocked with exit 126
+        blk = subprocess.run(["sleep", "20"], env=env_pm, capture_output=True, text=True, timeout=3)
         self.assertEqual(blk.returncode, 126)
-        self.assertIn("never sleep or poll", blk.stderr)
+        self.assertIn("max 15s startup check only", blk.stderr)
 
-        # Sub-second internal delay (e.g. shutdown 0.05s) still works cleanly
-        sub = subprocess.run(["sleep", "0.05"], env=env_pm, capture_output=True, text=True, timeout=3)
+        blk_min = subprocess.run(["sleep", "1m"], env=env_pm, capture_output=True, text=True, timeout=3)
+        self.assertEqual(blk_min.returncode, 126)
+
+        # Short startup check within configured limit (HERDR_GUARD_MAX_SLEEP) is allowed
+        env_pm_short = dict(env_pm)
+        env_pm_short["HERDR_GUARD_MAX_SLEEP"] = "0.2"
+        blk_over = subprocess.run(["sleep", "0.5"], env=env_pm_short, capture_output=True, text=True, timeout=3)
+        self.assertEqual(blk_over.returncode, 126)
+        sub = subprocess.run(["sleep", "0.05"], env=env_pm_short, capture_output=True, text=True, timeout=3)
         self.assertEqual(sub.returncode, 0)
 
         # Worker role (`coder`) is allowed to run `sleep` freely
