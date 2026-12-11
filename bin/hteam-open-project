@@ -71,6 +71,12 @@ def build_pm_brief(
         if active_mode == "auto"
         else ""
     )
+    roles_cfg = cfg.get("roles") or {}
+    role_summary = ", ".join(
+        f"{r}={((roles_cfg.get(r) or {}).get('runtime') or 'ask')}"
+        + (f"/{(roles_cfg.get(r) or {}).get('model')}" if (roles_cfg.get(r) or {}).get("model") else "")
+        for r in ("coder", "reviewer", "tester", "refactor", "sa", "investigator", "researcher", "documenter")
+    )
     return (
         f"# Project Manager Brief: {project['slug']}\n\n"
         f"[TASK] from: orchestrator ({controller}) -> to: pm-{project['slug']}\n"
@@ -100,9 +106,11 @@ def build_pm_brief(
         f"   - `implement`: full feature loop (`sa`, `researcher`, `investigator`, `coder`, `refactor`, `reviewer`, `tester`, `documenter`)\n"
         f"   - `auto`: classify each request via `hteam-decide` (`{dm_desc}` -> `explore`/`quick`/`fix`/`implement`){auto_note}\n"
         f"5. **Right-sized Autonomous Parallelism & Pipeline Scheduling (fast, never over-spawn):** Optimize for the shortest safe turnaround time — write tight briefs (exact target files, clear done criteria) and check Git/Vault yourself first. Always ask whether **1 `coder`** is enough before adding another: use 1 `coder` when sufficient or files are coupled; when independent non-overlapping parts genuinely save time, launch additional `coder` instances immediately (`--instance <tag> --work-branch <branch> --worktree` + explicit file ownership) without waiting for approval, and briefly inform the Human in Thai. **Pipeline without idle waits:** run `reviewer` + `tester` in parallel as soon as a feature's `coder` finishes (do not wait for unrelated features), run `documenter` asynchronously after each verified milestone (`log.md` 1 writer at a time), and wait only on hard dependencies (Feature X verify waits for Feature X code; merge + `worktree cleanup` waits for PASS).\n"
-        f"6. **Spawn subordinate in child terminal (and Swarm worktree lifecycle):**\n"
+        f"6. **Spawn subordinate in child terminal (push-based wait & Swarm worktree lifecycle):**\n"
         f"   {spawn_bin} <role> <brief-file> --project {project['slug']} --cwd {project['path']} --controller \"{controller_var}\" --transport {transport} --mode {active_mode} [--instance <tag>] [--work-branch <branch> --worktree]\n"
+        f"   - Configured role defaults (`ht config`): {role_summary}. Omit `--runtime`/`--model` so `hteam-spawn` uses these configured defaults automatically (never invent unverified `opencode/<model>` names).\n"
         f"   - For Swarm writers, always pass `--instance <tag> --work-branch <branch> --worktree`; keep worktrees during `reviewer`/`tester` checks, then run `{ht_bin} worktree cleanup` after merging verified branches.\n"
+        f"   - **NEVER run `sleep`, `while` loops, `hc wait`, `herdr pane wait-output`, or poll `hc read`/`hc get` repeatedly** while waiting for children! Summarize what is running in Thai and end your turn to receive Herdr push notifications (`<hc>` / `hc send`). Inspect with `hc read`/`hc get` once only on error/timeout or Human request.\n"
         f"7. Reply `[ACK]` to Orchestrator ({controller}) when ready (`{ack_cmd}`), then interact directly with the Human in Thai.\n"
     )
 

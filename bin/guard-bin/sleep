@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Anti-polling sleep guard for ht:
+# Blocks controller roles (pm/orchestrator) from running `sleep >= 1` polling loops,
+# enforcing event-driven waiting for push notifications (<hc> / hc send).
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_common.sh
+source "$SELF_DIR/_common.sh"
+
+GUARD_REAL_BIN=""
+rc=0
+guard_init_and_resolve sleep HERDR_REAL_SLEEP "$SELF_DIR" || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+REAL_SLEEP="$GUARD_REAL_BIN"
+ROLE="${HERDR_AGENT_ROLE:-unknown}"
+
+if [ "$ROLE" = "pm" ] || [ "$ROLE" = "orchestrator" ]; then
+  is_subsecond=true
+  for arg in "$@"; do
+    case "$arg" in
+      -*) ;;
+      0|0.*|.*)
+        clean="${arg%s}"
+        case "$clean" in
+          *[!0-9.]*|"" ) is_subsecond=false ;;
+        esac
+        ;;
+      *)
+        is_subsecond=false
+        ;;
+    esac
+  done
+  if [ "$is_subsecond" != "true" ] || [ "$#" -eq 0 ]; then
+    echo "sleep: blocked by ht policy (role=$ROLE): never sleep or poll child panes/terminals; end your turn and wait for push notifications (<hc> / hc send)." >&2
+    exit 126
+  fi
+fi
+
+exec "$REAL_SLEEP" "$@"

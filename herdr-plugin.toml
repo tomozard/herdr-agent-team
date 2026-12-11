@@ -22,6 +22,7 @@ command = [
   "bin/guard-bin/git",
   "bin/guard-bin/gh",
   "bin/guard-bin/glab",
+  "bin/guard-bin/sleep",
 ]
 
 [[build]]

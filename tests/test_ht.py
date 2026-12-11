@@ -1088,11 +1088,14 @@ esac
         self.assertIn("turnaround time", pm_prompt)
         self.assertIn("worktree cleanup", pm_prompt)
         self.assertIn("without waiting for human approval", pm_prompt)
+        self.assertIn("never sleep or poll", pm_prompt)
         self.assertIn("right-sized autonomous parallelism", joined.lower())
         self.assertIn("without waiting for approval", joined.lower())
         self.assertIn("never over-spawn", joined.lower())
         self.assertIn("pipeline without idle waits", joined.lower())
         self.assertIn("worktree cleanup", joined.lower())
+        self.assertIn("configured role defaults", joined.lower())
+        self.assertIn("never run `sleep`", joined.lower())
 
     def test_decision_api_user_agent_and_http_error_message(self) -> None:
         import io
@@ -1489,6 +1492,30 @@ esac
         orch_joined = " ".join(json.loads(start_dry.stdout)["argv"])
         self.assertIn("Proactive Startup Digest", orch_joined)
         self.assertIn("demo_app", orch_joined)
+
+    def test_guard_bin_sleep_blocks_pm_polling_but_allows_subsecond_and_workers(self) -> None:
+        guard_dir = ROOT / "bin" / "guard-bin"
+        env_pm = self._env()
+        env_pm["HERDR_AGENT_ROLE"] = "pm"
+        env_pm["HERDR_REPO_MODE"] = "read_only"
+        env_pm["HERDR_REAL_SLEEP"] = "/bin/sleep"
+        env_pm["PATH"] = f"{guard_dir}:/bin:/usr/bin"
+
+        # Controller sleeping >= 1s is blocked with exit 126
+        blk = subprocess.run(["sleep", "5"], env=env_pm, capture_output=True, text=True, timeout=3)
+        self.assertEqual(blk.returncode, 126)
+        self.assertIn("never sleep or poll", blk.stderr)
+
+        # Sub-second internal delay (e.g. shutdown 0.05s) still works cleanly
+        sub = subprocess.run(["sleep", "0.05"], env=env_pm, capture_output=True, text=True, timeout=3)
+        self.assertEqual(sub.returncode, 0)
+
+        # Worker role (`coder`) is allowed to run `sleep` freely
+        env_coder = dict(env_pm)
+        env_coder["HERDR_AGENT_ROLE"] = "coder"
+        env_coder["HERDR_REPO_MODE"] = "write"
+        ok = subprocess.run(["sleep", "0.05"], env=env_coder, capture_output=True, text=True, timeout=3)
+        self.assertEqual(ok.returncode, 0)
 
 
 if __name__ == "__main__":

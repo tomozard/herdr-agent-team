@@ -2051,6 +2051,7 @@ def wrap_guarded_env(
     real_git = find_real_binary("git", "HERDR_REAL_GIT", guard_dir) or "/usr/bin/git"
     real_gh = find_real_binary("gh", "HERDR_REAL_GH", guard_dir)
     real_glab = find_real_binary("glab", "HERDR_REAL_GLAB", guard_dir)
+    real_sleep = find_real_binary("sleep", "HERDR_REAL_SLEEP", guard_dir) or "/bin/sleep"
     bin_dir = str(ROOT_DIR / "bin")
 
     guard_real = os.path.realpath(guard_dir)
@@ -2075,6 +2076,7 @@ def wrap_guarded_env(
         "HERDR_REAL_GIT": real_git,
         "HERDR_REAL_GH": real_gh,
         "HERDR_REAL_GLAB": real_glab,
+        "HERDR_REAL_SLEEP": real_sleep,
         "HERDR_APP_BIN": herdr_app_bin(),
         "HC_BIN": hc_bin(),
         "HERDR_BIN_PATH": herdr_tui_bin(),
