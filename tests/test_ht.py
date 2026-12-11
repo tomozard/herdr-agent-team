@@ -240,6 +240,44 @@ esac
         )
         self.assertEqual(json.loads(p6.stdout)["mode"], "implement")
 
+        # Verify explore blocks documenter for repository writes, but permits scoped Vault writes
+        p7_repo_doc = subprocess.run(
+            [str(BIN / "hteam-spawn"), "documenter", str(brief), "--project", "demo_app", "--cwd", str(self.project_dir), "--controller", "t11", "--mode", "explore", "--dry-run"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(p7_repo_doc.returncode, 0)
+        self.assertIn("requires --knowledge-source vault", p7_repo_doc.stderr)
+
+        vault_dir = self.tmp_path / "vault_explore"
+        core.init_vault(str(vault_dir))
+        p7_vault_doc = subprocess.run(
+            [
+                str(BIN / "hteam-spawn"),
+                "documenter",
+                str(brief),
+                "--project",
+                "demo_app",
+                "--cwd",
+                str(self.project_dir),
+                "--controller",
+                "t11",
+                "--mode",
+                "explore",
+                "--knowledge-source",
+                "vault",
+                "--vault-path",
+                str(vault_dir),
+                "--vault-write-scope",
+                "projects/demo_app/explore.md",
+                "--dry-run",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(p7_vault_doc.stdout)["mode"], "explore")
+
     def test_pm_can_read_git_uat_and_gh_glab_but_cannot_mutate(self) -> None:
         env = self._env()
         env["HERDR_AGENT_ROLE"] = "pm"
@@ -1492,6 +1530,18 @@ esac
         orch_joined = " ".join(json.loads(start_dry.stdout)["argv"])
         self.assertIn("Proactive Startup Digest", orch_joined)
         self.assertIn("demo_app", orch_joined)
+
+        # PM brief explicitly instructs automatic Vault recording without asking permission or waiting for merge/deploy
+        pm_dry = subprocess.run(
+            [str(BIN / "hteam-open-project"), "demo_app", "--controller", "t10", "--mode", "fix", "--vault-path", str(vault_dir), "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pm_joined = " ".join(json.loads(pm_dry.stdout)["argv"])
+        self.assertIn("spawn `documenter` automatically without asking the Human first", pm_joined)
+        self.assertIn("do NOT wait for merge/deploy", pm_joined)
 
     def test_guard_bin_sleep_blocks_pm_polling_but_allows_subsecond_and_workers(self) -> None:
         guard_dir = ROOT / "bin" / "guard-bin"

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hteam_core as core  # noqa: E402
 
 MODE_ALLOWED_ROLES = {
-    "explore": {"investigator", "researcher", "sa"},
+    "explore": {"investigator", "researcher", "sa", "documenter"},
     "quick": {"coder", "refactor", "documenter"},
     "fix": {"coder", "refactor", "reviewer", "investigator", "documenter"},
     "implement": {"sa", "researcher", "investigator", "coder", "refactor", "reviewer", "tester", "documenter"},
@@ -72,6 +72,12 @@ def main() -> int:
     if args.role not in allowed:
         print(
             f"hteam-spawn: role '{args.role}' is not enabled in mode '{mode}' (allowed: {sorted(allowed)})",
+            file=sys.stderr,
+        )
+        return 2
+    if mode == "explore" and args.role == "documenter" and args.knowledge_source != "vault":
+        print(
+            "hteam-spawn: role 'documenter' in mode 'explore' requires --knowledge-source vault (repository stays read-only)",
             file=sys.stderr,
         )
         return 2
