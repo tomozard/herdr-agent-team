@@ -63,7 +63,7 @@ DEFAULT_REGISTRY_PATH = _INITIAL_REGISTRY_PATH
 _INITIAL_STATE_DIR = default_state_dir()
 DEFAULT_STATE_DIR = _INITIAL_STATE_DIR
 
-SUPPORTED_RUNTIMES = ("agy", "pi", "claude", "opencode", "codex")
+SUPPORTED_RUNTIMES = ("agy", "pi", "claude", "opencode", "codex", "freehand")
 WORKFLOW_MODES = ("explore", "quick", "fix", "implement")
 PROJECT_MODES = ("auto", "explore", "quick", "fix", "implement")
 MODE_ALIASES = {
@@ -460,6 +460,17 @@ def discover_models(runtime: str, cfg: dict[str, Any] | None = None) -> list[str
         for item in cache.get("models") or []:
             if isinstance(item, dict) and item.get("slug"):
                 add(str(item["slug"]))
+    elif runtime == "freehand":
+        fh_bin = find_executable("freehand")
+        if fh_bin:
+            try:
+                proc = subprocess.run([fh_bin, "models"], capture_output=True, text=True, timeout=6)
+                for line in proc.stdout.splitlines():
+                    tok = line.strip().split()[0] if line.strip() else ""
+                    if tok and not tok.startswith("-"):
+                        add(tok)
+            except Exception:
+                pass
     elif runtime == "agy":
         agy_bin = find_executable("agy")
         if agy_bin:
@@ -513,7 +524,7 @@ def resolve_role_selection(
     if runtime in ("", "ask", "auto"):
         available = [rt for rt, p in probe_runtimes().items() if p]
         if not available:
-            raise ValueError("No supported agent CLI found (agy, pi, claude, opencode, codex)")
+            raise ValueError(f"No supported agent CLI found ({', '.join(SUPPORTED_RUNTIMES)})")
         runtime = available[0]
     elif fallback_missing and not locked and not requested_runtime.strip() and not find_executable(runtime):
         available = [rt for rt, p in probe_runtimes().items() if p]
@@ -600,6 +611,19 @@ def build_agent_argv(
         if model:
             argv += ["-m", model]
         argv.append(combined)
+    elif runtime == "freehand":
+        go_model = model.split("/", 1)[1] if "/" in model else model
+        if role in ("orchestrator", "pm"):
+            launcher = find_executable("freehand-resident") or str(ROOT_DIR / "bin" / "freehand-resident")
+            argv = [launcher, "--first", combined, "--label", label]
+            if go_model:
+                argv += ["--model", go_model]
+        else:
+            launcher = find_executable("freehand-go") or str(ROOT_DIR / "bin" / "freehand-go")
+            if go_model:
+                extra_env["FREEHAND_GO_MODEL"] = go_model
+            extra_env["FREEHAND_GO_SESSION"] = "fh-" + re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+            argv = [launcher, "-p", combined]
     else:
         raise ValueError(f"Unsupported runtime: {runtime}")
 
@@ -906,10 +930,10 @@ def resolve_transport(requested: str = "", cfg: dict[str, Any] | None = None) ->
         or str((cfg or {}).get("transport") or "")
         or "auto"
     ).strip().lower()
-    if raw in ("app", "tui"):
+    if raw in ("app", "tui", "rex"):
         return raw
     if raw != "auto":
-        raise ValueError(f"Unsupported transport '{raw}'. Choose: auto, app, tui")
+        raise ValueError(f"Unsupported transport '{raw}'. Choose: auto, app, tui, rex")
     if (
         os.environ.get("HERDR_PANE_ID")
         or os.environ.get("HERDR_WORKSPACE_ID")
@@ -918,6 +942,8 @@ def resolve_transport(requested: str = "", cfg: dict[str, Any] | None = None) ->
         return "tui"
     if os.environ.get("HC_TERMINAL_ID"):
         return "app"
+    if os.environ.get("REX_BLOCK"):
+        return "rex"
     tui = find_executable("herdr", "HERDR_BIN_PATH") or find_executable("herdr", "HERDR_BIN")
     has_app = bool(
         find_executable("herdr-core", "HC_BIN")
@@ -1049,6 +1075,122 @@ def tui_split_and_run(
             pass
     tui_run_json(["pane", "run", pane_id, shlex.join(cmd_argv)], herdr)
     return pane_id
+
+
+# ---------------------------------------------------------------------------
+# Rex transport (Superlogical Rex). Mapping: Rex session = team space,
+# Rex window = tab, Rex block = pane. The controller id is $REX_BLOCK.
+# ---------------------------------------------------------------------------
+
+REX_DEFAULT_BIN = (
+    "~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/"
+    "Rex Server.app/Contents/MacOS/rex"
+)
+
+
+def rex_bin() -> str:
+    found = find_executable("rex", "REX_BIN")
+    if found:
+        return found
+    default = os.path.expanduser(REX_DEFAULT_BIN)
+    return default if os.path.isfile(default) else "rex"
+
+
+def rex_json(args: list[str], rex: str | None = None) -> dict[str, Any]:
+    """Run a `rex` command and return parsed JSON (callers pass --json)."""
+    return run_json_cmd([rex or rex_bin(), *args])
+
+
+def rex_find_session(label: str, rex: str | None = None) -> str:
+    """Return the session id whose label equals `label`, or ''."""
+    try:
+        res = rex_json(["ls", "--json"], rex)
+    except RuntimeError:
+        return ""
+    for sess in res.get("sessions") or []:
+        if str(sess.get("label") or "") == label:
+            return str(sess.get("session_id") or "")
+    return ""
+
+
+def rex_first_block(res: dict[str, Any]) -> str:
+    ids = res.get("block_ids") or []
+    if not ids:
+        for win in res.get("initial_windows") or []:
+            ids = win.get("block_ids") or []
+            if ids:
+                break
+    return str(ids[0]) if ids else ""
+
+
+def rex_open_tab_or_session(
+    space_label: str,
+    tab_label: str,
+    cwd: str,
+    cmd_argv: list[str],
+    focus: bool = True,
+    rex: str | None = None,
+) -> tuple[str, str, str]:
+    """Ensure a Rex session exists for space_label, open a window in it running cmd_argv.
+
+    Returns (session_id, window_id, block_id).
+    """
+    session_id = rex_find_session(space_label, rex)
+    if session_id:
+        args = ["run", "-s", session_id, "--cwd", cwd, "--interactive", "--json"]
+        if tab_label:
+            args += ["--label", tab_label]
+        if not focus:
+            args += ["--focus=false"]
+        res = rex_json([*args, "--", *cmd_argv], rex)
+        window_id = str(res.get("window_id") or "")
+    else:
+        args = ["new", space_label, "--cwd", cwd, "--interactive", "--json"]
+        if tab_label:
+            args += ["--window", tab_label]
+        res = rex_json([*args, "--", *cmd_argv], rex)
+        session_id = str(res.get("session_id") or "")
+        wins = res.get("initial_windows") or []
+        window_id = str((wins[0] if wins else {}).get("window_id") or "")
+    block_id = rex_first_block(res)
+    if not block_id:
+        raise RuntimeError(f"rex did not return a block id when opening session '{space_label}'")
+    if tab_label:
+        try:
+            rex_json(["block", "rename", block_id, tab_label], rex)
+        except RuntimeError:
+            pass
+    return session_id, window_id, block_id
+
+
+def rex_split_and_run(
+    cwd: str,
+    cmd_argv: list[str],
+    direction: str = "right",
+    target_block: str = "",
+    label: str = "",
+    focus: bool = False,
+    rex: str | None = None,
+) -> str:
+    """Split a Rex block and launch cmd_argv inside the new block. Returns the block id."""
+    args = ["split", "--split", direction, "--cwd", cwd, "--interactive", "--json"]
+    anchor = target_block or os.environ.get("REX_BLOCK", "")
+    if anchor:
+        args += ["-b", anchor]
+    if label:
+        args += ["--label", label]
+    if not focus:
+        args += ["--focus=false"]
+    res = rex_json([*args, "--", *cmd_argv], rex)
+    block_id = rex_first_block(res)
+    if not block_id:
+        raise RuntimeError("rex split did not return a block id")
+    return block_id
+
+
+def rex_send_message_cmd(controller: str, message: str = "<message>") -> str:
+    """Shell snippet an agent runs to push a message to the controller block."""
+    return f'rex send -b {controller} "{message}" && rex send-key -b {controller} enter'
 
 
 def sessions_file() -> Path:
@@ -2091,6 +2233,30 @@ def wrap_guarded_env(
     return cmd
 
 
+def _stdin_is_tty() -> bool:
+    """True only when raw keystrokes can be read (a real terminal, not a pipe)."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def back_key() -> str:
+    """Label of the 'go back' key for this terminal."""
+    return "Esc" if _stdin_is_tty() else "b"
+
+
+def back_hint() -> str:
+    """Inline hint such as 'Esc=back' (or 'b=back' where Esc cannot be read)."""
+    return f"{back_key()}=back"
+
+
+def _clean_input(raw: str) -> str:
+    cleaned = raw.replace("\ufffd", "")
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+    return cleaned.strip()
+
+
 def safe_input(prompt: str = "") -> str:
     """Read terminal input safely even if stray/partial non-UTF-8 bytes exist in stdin."""
     for io_stream in (sys.stdin, sys.stdout):
@@ -2099,10 +2265,92 @@ def safe_input(prompt: str = "") -> str:
                 io_stream.reconfigure(errors="replace")
             except Exception:
                 pass
-    raw = input(prompt)
-    cleaned = raw.replace("\ufffd", "")
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
-    return cleaned.strip()
+    return _clean_input(input(prompt))
+
+
+def read_input(prompt: str = "", allow_esc_back: bool = False) -> str:
+    """Read one line of terminal input.
+
+    With allow_esc_back on a real TTY, a bare Esc returns "b" (go back) at once,
+    without waiting for Enter. Arrow keys and other escape sequences are
+    swallowed so they never land in the answer. Non-TTY stdin (pipes, CI,
+    tests) falls back to plain line input, where "b" still means back.
+    """
+    if not allow_esc_back or not _stdin_is_tty():
+        return safe_input(prompt)
+
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    buf: list[str] = []
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        while True:
+            first = os.read(fd, 1)
+            if not first:
+                raise EOFError
+            byte = first[0]
+            if first in (b"\r", b"\n"):
+                break
+            if first == b"\x03":
+                raise KeyboardInterrupt
+            if first == b"\x04":
+                raise EOFError
+            if first in (b"\x7f", b"\x08"):
+                if buf:
+                    buf.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            if first == b"\x15":  # Ctrl-U clears the line
+                while buf:
+                    buf.pop()
+                    sys.stdout.write("\b \b")
+                sys.stdout.flush()
+                continue
+            if first == b"\x1b":
+                # Bare Esc = back. Esc followed by '[' / 'O' is an arrow/Home/PgUp
+                # sequence: swallow it and keep editing instead of going back.
+                if not select.select([fd], [], [], 0.06)[0]:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return "b"
+                follow = os.read(fd, 1)
+                if follow not in (b"[", b"O"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return "b"
+                for _ in range(5):
+                    if not select.select([fd], [], [], 0.02)[0]:
+                        break
+                    nxt = os.read(fd, 1)
+                    if nxt and 0x40 <= nxt[0] <= 0x7E:
+                        break
+                continue
+            if byte < 32:
+                continue  # other control keys are ignored, never stored
+            width = 1
+            if byte >> 5 == 0b110:
+                width = 2
+            elif byte >> 4 == 0b1110:
+                width = 3
+            elif byte >> 3 == 0b11110:
+                width = 4
+            raw = first if width == 1 else first + os.read(fd, width - 1)
+            text = raw.decode("utf-8", "replace")
+            buf.append(text)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return _clean_input("".join(buf))
 
 
 def interactive_pick_model(
@@ -2127,10 +2375,10 @@ def interactive_pick_model(
         if blocked_models:
             print(f"  ({len(blocked_models)} blocked models hidden)")
         if allow_back:
-            print("  [b] Back")
+            print(f"  [{back_key()}] Back")
 
-        hint = "[0, number, /filter, or b=back]" if allow_back else "[0, number, or /filter]"
-        raw = safe_input(f"Select model for {runtime} {hint}: ")
+        hint = f"[0, number, /filter, or {back_hint()}]" if allow_back else "[0, number, or /filter]"
+        raw = read_input(f"Select model for {runtime} {hint}: ", allow_esc_back=allow_back)
         if allow_back and raw.lower() in ("b", "back"):
             return None
         if not raw:
@@ -2175,10 +2423,10 @@ def interactive_pick_runtime(
             mark = " (default)" if default_rt == "ask" else ""
             print(f"  [a] ask       [prompt every time]{mark}")
         if allow_back:
-            print("  [b] Back (cancel)")
+            print(f"  [{back_key()}] Back (cancel)")
 
-        hint = f"[{default_rt}, b=back]" if allow_back else f"[{default_rt}]"
-        raw = safe_input(f"Select runtime {hint}: ").lower()
+        hint = f"[{default_rt}, {back_hint()}]" if allow_back else f"[{default_rt}]"
+        raw = read_input(f"Select runtime {hint}: ", allow_esc_back=allow_back).lower()
         if allow_back and raw in ("b", "back"):
             return None
         if not raw:

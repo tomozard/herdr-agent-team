@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Keep one Freehand session alive across messages.
+
+``freehand -p`` is one-shot: it runs a task, prints a summary and exits. This
+wrapper runs the first prompt, remembers the session id from the JSON event
+stream, then reads further messages from stdin and runs each one as another
+turn of the same session (``--resume <id> -p``).
+
+That is what lets Freehand host long-lived roles (orchestrator, pm) in Herdr:
+the pane process stays alive and ``hc send`` text arrives on its stdin.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+
+
+def run_turn(freehand: str, prompt: str, model: str, resume: str, label: str) -> str:
+    cmd = [freehand]
+    if resume:
+        cmd += ["--resume", resume]
+    if model:
+        cmd += ["--model", model]
+    cmd += ["-p", prompt, "--json"]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    session_id = resume
+    saw_text = False
+    summary = ""
+    status = ""
+    usage: dict = {}
+    try:
+        for line in proc.stdout or []:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = event.get("type")
+            if kind == "session":
+                session_id = str(event.get("id") or session_id)
+            elif kind == "text":
+                saw_text = True
+                sys.stdout.write(str(event.get("delta") or ""))
+                sys.stdout.flush()
+            elif kind == "tool_start":
+                name = event.get("name") or "tool"
+                args = json.dumps(event.get("args") or {}, ensure_ascii=False)
+                print(f"\n$ {name} {args[:160]}", flush=True)
+            elif kind == "result":
+                summary = str(event.get("summary") or "").strip()
+                status = str(event.get("status") or "")
+                usage = event.get("usage") or {}
+    finally:
+        proc.wait()
+
+    if not saw_text and summary:
+        print(summary, flush=True)
+    bits = [b for b in (status, str(usage.get("model_calls", "")) + " calls" if usage.get("model_calls") else "") if b]
+    if usage.get("cost_usd") is not None:
+        bits.append(f"${usage['cost_usd']:.4f}")
+    if proc.returncode not in (0, None):
+        bits.append(f"exit {proc.returncode}")
+    print(f"\n[{label}] {' · '.join(bits) or 'turn done'}", flush=True)
+    if not session_id:
+        print("freehand-resident: no session id seen; the next turn starts a new session", file=sys.stderr)
+    return session_id
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="freehand-resident")
+    parser.add_argument("--first", required=True, help="first prompt (role prompt + brief)")
+    parser.add_argument("--model", default="", help="model id for every turn")
+    parser.add_argument("--label", default="freehand", help="name shown in status lines")
+    parser.add_argument("--freehand-bin", default="", help="freehand executable (default: from PATH)")
+    args = parser.parse_args()
+
+    freehand = args.freehand_bin or shutil.which("freehand") or "freehand"
+    session_id = run_turn(freehand, args.first, args.model, "", args.label)
+    print(f"[{args.label}] ready. Send the next message (Ctrl-D to quit).", flush=True)
+
+    try:
+        for line in sys.stdin:
+            message = line.rstrip("\n")
+            if not message.strip():
+                continue
+            if message.strip() in ("/quit", "/exit"):
+                break
+            session_id = run_turn(freehand, message, args.model, session_id, args.label)
+            print(f"[{args.label}] ready. Send the next message (Ctrl-D to quit).", flush=True)
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

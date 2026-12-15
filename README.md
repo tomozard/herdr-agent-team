@@ -6,7 +6,7 @@
 1. **รองรับทั้ง Herdr TUI Plugin และ Herdr Desktop App**
    - ใช้งานผ่าน Plugin Actions/Panes ใน `herdr` หรือสั่งตรงจากเทอร์มินัลด้วย `ht`
 2. **เลือก Runtime & Model ได้เองทุกบทบาท**
-   - รองรับ `agy`, `pi`, `claude`, `opencode`, `codex`
+   - รองรับ `agy`, `pi`, `claude`, `opencode`, `codex`, `freehand` (ผ่าน `freehand-go` สำหรับ OpenCode Go)
    - เลือกตอนเปิด (`ht --pick`), ระบุผ่าน flag (`--runtime`, `--manager-runtime`), หรือตั้งค่าถาวร (`ht config`)
 3. **ล็อกบทบาทและบล็อกโมเดล/Provider (`ht lock`)**
    - บล็อกโมเดลหรือ provider (`--block-model`, `--block-provider`)
@@ -34,7 +34,7 @@
 ## การติดตั้งและการใช้งาน
 
 ### 1. ติดตั้งเป็น Herdr TUI Plugin (สำหรับทุกเครื่อง — macOS / Linux)
-ต้องมี `herdr` (0.9.0+), `python3`, และ CLI agent อย่างน้อย 1 ตัว (`claude`, `pi`, `agy`, `opencode`, หรือ `codex` — บทบาทที่ไม่ได้ติดตั้ง CLI ไว้จะ fallback ไปใช้ CLI ที่เครื่องมีให้อัตโนมัติ)
+ต้องมี `herdr` (0.9.0+), `python3`, และ CLI agent อย่างน้อย 1 ตัว (`claude`, `pi`, `agy`, `opencode`, `codex`, หรือ `freehand` — บทบาทที่ไม่ได้ติดตั้ง CLI ไว้จะ fallback ไปใช้ CLI ที่เครื่องมีให้อัตโนมัติ)
 ```bash
 herdr plugin install tomozard/herdr-agent-team -y
 ```
@@ -43,6 +43,19 @@ herdr plugin install tomozard/herdr-agent-team -y
 *(หากเคยติดตั้งแบบ manual symlink ไปยัง repo เก่าไว้ที่อื่น เช่น `which ht` ไม่ตรงกับ `~/.local/bin/ht` หรือยังไม่เห็นตัวเลือกใหม่ ให้รัน `herdr plugin install tomozard/herdr-agent-team -y` อีกครั้งแล้วตรวจด้วย `ht check`)*
 
 *(หากเครื่องใหม่ยังไม่มีไฟล์ `workspace-registry.yaml` หรือ `vault` สามารถสั่ง `ht config` → `w`/`p`/`v` หรือรัน `ht vault init` และ `ht projects scan` จากใน plugin / terminal ได้เลย)*
+
+### 1.1 ใช้งานบน Rex (Superlogical) — คำสั่ง `rteam`
+ทีมเดียวกันรันบน [Rex](https://www.superlogical.com/rex) ได้ผ่าน transport `rex` (session = space, window = tab, block = pane, `$REX_BLOCK` = controller id)
+```bash
+# ทำครั้งเดียว
+ln -s "$PWD/bin/rteam" ~/.local/bin/rteam
+# ในหน้าต่าง Rex:
+rteam start        # เปิด Orchestrator ใน session "Herdr Team"
+rteam open <slug>  # เปิด PM ของโปรเจกต์ (ปกติ Orchestrator เรียกให้เอง)
+rteam stop         # ปิดทีม
+rteam check        # ตรวจสถานะ (มีบรรทัด rex)
+```
+ต้องมีคำสั่ง `rex` ใน PATH (หรือตั้ง `REX_BIN`) การตรวจ transport อัตโนมัติจะเลือก `rex` เมื่อมี `$REX_BLOCK` และไม่มีตัวแปรของ Herdr หรือบังคับด้วย `--transport rex` / `HERDR_TEAM_TRANSPORT=rex`
 
 ### 2. ใช้งานผ่านคำสั่ง `ht` บน CLI
 ```bash
@@ -87,6 +100,31 @@ ht lock --lock-role pm claude --model sonnet
 ht --transport tui
 ht stop --transport tui
 ```
+
+## Freehand + OpenCode Go
+
+OpenCode Go ต้องได้รับ header `x-opencode-session` ทุก request แต่ Freehand ไม่รองรับ custom header จึงมีตัวช่วยในปลั๊กอิน:
+
+- `bin/freehand-go-proxy` — proxy เล็ก ๆ บน `127.0.0.1` ที่เติม header ให้ก่อนส่งต่อไป OpenCode Go (ไม่เก็บ API key; ส่ง `Authorization` ของ Freehand ต่อ) ใช้ `--derive-session` เพื่อแยก session ตามบทสนทนาเมื่อรัน proxy ตัวเดียวร่วมกันหลาย session
+- `bin/freehand-go` — wrapper เปิด proxy ชั่วคราวแล้วรัน Freehand ผ่าน OpenCode Go
+
+หรือจะรัน proxy ค้างไว้ (เช่นผ่าน launchd) แล้วตั้ง `api_base` ใน `~/.freehand/config.json` ชี้ไปที่ proxy ก็ทำให้ `freehand` ธรรมดาใช้ OpenCode Go ได้โดยไม่ต้องผ่าน wrapper
+
+```bash
+# เก็บ API key ครั้งเดียว (อ่านจาก OPENCODE_API_KEY หรือ auth ของ OpenCode)
+freehand login --key-env OPENCODE_API_KEY
+
+# ใช้ Freehand กับ OpenCode Go (ค่าเริ่มต้น deepseek-v4-pro)
+freehand-go                      # interactive
+freehand-go -p "fix the test"     # headless
+FREEHAND_GO_MODEL=kimi-k3.1-pro freehand-go
+```
+
+ในทีม Agent Team: `hteam-spawn ... --runtime freehand --model opencode-go/<model>` (หรือ `ht config` → เลือก runtime `freehand`)
+
+> **การทำงานในทีม:**
+> - worker roles รันแบบ headless one-shot (`-p`) แล้วรายงานกลับ controller ผ่าน `hc send`
+> - `orchestrator`/`pm` ใช้ `bin/freehand-resident` ซึ่งคง Freehand session ไว้และรับข้อความต่อเนื่องทาง stdin (ผ่าน `hc send`) ทีละ turn
 
 ## การป้องกันการค้าง (Timeout & Recursion Guard)
 - ทุกคำสั่ง `git` / `gh` / `glab` ที่รันผ่าน `guard-bin` จะตรวจซ้ำไม่ให้วนเรียกตัวเอง (`HERDR_GUARD_DEPTH` สูงสุด 3 ชั้น -> exit `126`) และจำกัดเวลาทำงานอัตโนมัติผ่าน `ht-timeout`

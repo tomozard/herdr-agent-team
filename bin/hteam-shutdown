@@ -128,9 +128,55 @@ def _cleanup_worktrees(dry_run: bool, force: bool) -> list[dict]:
     return core.cleanup_all_tracked_worktrees(force=force)
 
 
+def close_rex_block(rex: str, block_id: str, dry_run: bool = False) -> int:
+    time.sleep(0.3)
+    cmd = [rex, "block", "close", block_id]
+    if dry_run:
+        print(json.dumps({"would_run": cmd}))
+        return 0
+    try:
+        core.run_json_cmd(cmd)
+    except RuntimeError:
+        pass
+    return 0
+
+
+def shutdown_rex(args: argparse.Namespace, control_name: str) -> int:
+    rex = core.rex_bin()
+    tracked = core.load_tracked_space_entries()
+    live = {
+        str(s.get("session_id") or ""): str(s.get("label") or "")
+        for s in (core.rex_json(["ls", "--json"], rex).get("sessions") or [])
+    }
+    project_ids: list[str] = []
+    control_ids: list[str] = []
+    for sid, label in live.items():
+        entry = tracked.get(sid) or {}
+        if entry.get("kind") == "project":
+            project_ids.append(sid)
+        elif entry.get("kind") == "control" or label == control_name:
+            control_ids.append(sid)
+    closed: list[str] = []
+    for sid in project_ids:
+        closed.append(live[sid] or sid)
+        if not args.dry_run:
+            core.run_json_cmd([rex, "kill", sid])
+    if not args.keep_orchestrator:
+        for sid in control_ids:
+            closed.append(f"control:{live[sid] or sid}")
+            if not args.dry_run:
+                # The orchestrator may be running inside this session: kill detached.
+                _detach_cmd([rex, "kill", sid])
+    if not args.dry_run:
+        core.clear_tracked_spaces(keep_control=args.keep_orchestrator)
+    wt_results = _cleanup_worktrees(args.dry_run, args.force_clean_worktrees)
+    print(json.dumps({"transport": "rex", "closed": closed, "worktrees": wt_results, "dry_run": args.dry_run}, indent=2, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="hteam-shutdown")
-    parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    parser.add_argument("--transport", choices=["auto", "app", "tui", "rex"], default="", help="UI transport: auto, app, tui, or rex")
     parser.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
     parser.add_argument("--close-terminal", metavar="TID", help="Close only the Herdr App tab/space hosting TID")
     parser.add_argument("--close-pane", metavar="PANE_ID", help="Close only the Herdr TUI pane PANE_ID")
@@ -142,12 +188,17 @@ def main() -> int:
     transport = core.resolve_transport(args.transport, cfg)
 
     if args.close_pane:
+        if transport == "rex":
+            return close_rex_block(core.rex_bin(), args.close_pane, dry_run=args.dry_run)
         return close_tui_pane(core.herdr_tui_bin(), args.close_pane, dry_run=args.dry_run)
 
     if args.close_terminal:
         return close_terminal_panel(core.herdr_app_bin(), args.close_terminal, dry_run=args.dry_run)
 
     control_name = cfg.get("space_name") or "Herdr Team"
+
+    if transport == "rex":
+        return shutdown_rex(args, control_name)
 
     if transport == "tui":
         herdr = core.herdr_tui_bin()

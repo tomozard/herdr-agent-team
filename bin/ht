@@ -66,6 +66,8 @@ def cmd_check(cfg: dict, requested_transport: str = "") -> int:
     print(f"  herdr-app:      {app} ({'ok' if os.path.exists(app) else 'missing'})")
     print(f"  herdr-core:     {hc} ({'ok' if os.path.exists(hc) else 'missing'})")
     print(f"  herdr-tui:      {tui} ({tui_state})")
+    rex = core.rex_bin()
+    print(f"  rex:            {rex} ({'ok' if os.path.exists(rex) or shutil.which(rex) else 'missing'})")
     print("  runtimes:")
     for rt, path in core.probe_runtimes().items():
         models = [m for m in core.discover_models(rt, cfg) if not core.is_model_blocked(m, cfg)]
@@ -113,34 +115,37 @@ def _edit_locks_interactive(cfg: dict) -> None:
         print(f"  Blocked models:    {cfg.get('blocked_models') or []}")
         print("  [1] Block a provider       [2] Unblock a provider")
         print("  [3] Block a model/pattern  [4] Unblock a model/pattern")
-        print("  [5] Toggle role lock       [b/Enter] Back")
-        choice = input("Choice: ").strip().lower()
+        print(f"  [5] Toggle role lock       [{core.back_key()}/Enter] Back")
+        choice = core.read_input(f"Choice ({core.back_key()}/Enter=back): ", allow_esc_back=True).lower()
         if not choice or _is_back(choice):
             return
+        hint = core.back_hint()
         if choice == "1":
-            val = input("Provider to block (or b=back): ").strip()
+            val = core.read_input(f"Provider to block ({hint}): ", allow_esc_back=True).strip()
             if val and not _is_back(val):
                 bp = list(cfg.get("blocked_providers") or [])
                 if val not in bp:
                     bp.append(val)
                 cfg["blocked_providers"] = bp
         elif choice == "2":
-            val = input("Provider to unblock (or b=back): ").strip()
+            val = core.read_input(f"Provider to unblock ({hint}): ", allow_esc_back=True).strip()
             if val and not _is_back(val):
                 cfg["blocked_providers"] = [p for p in (cfg.get("blocked_providers") or []) if p != val]
         elif choice == "3":
-            val = input("Model or glob to block (e.g. claude-opus-*, or b=back): ").strip()
+            val = core.read_input(
+                f"Model or glob to block (e.g. claude-opus-*, {hint}): ", allow_esc_back=True
+            ).strip()
             if val and not _is_back(val):
                 bm = list(cfg.get("blocked_models") or [])
                 if val not in bm:
                     bm.append(val)
                 cfg["blocked_models"] = bm
         elif choice == "4":
-            val = input("Model or glob to unblock (or b=back): ").strip()
+            val = core.read_input(f"Model or glob to unblock ({hint}): ", allow_esc_back=True).strip()
             if val and not _is_back(val):
                 cfg["blocked_models"] = [m for m in (cfg.get("blocked_models") or []) if m != val]
         elif choice == "5":
-            role = input("Role name to lock/unlock (or b=back): ").strip()
+            role = core.read_input(f"Role name to lock/unlock ({hint}): ", allow_esc_back=True).strip()
             if role and not _is_back(role) and role in (cfg.get("roles") or {}):
                 cur = bool(cfg["roles"][role].get("locked", False))
                 cfg["roles"][role]["locked"] = not cur
@@ -161,9 +166,11 @@ def _edit_decision_model_interactive(cfg: dict) -> None:
             spec = core.DECISION_PROVIDERS[prov]
             mark = " (current)" if prov == cur_prov else ""
             print(f"  [{idx}] {prov:<9} {spec['label']} (default: {spec['default_model']}){mark}")
-        print("  [b] Back")
+        print(f"  [{core.back_key()}] Back")
 
-        raw = core.safe_input(f"Select decision provider [{cur_prov}, b=back]: ").lower()
+        raw = core.read_input(
+            f"Select decision provider [{cur_prov}, {core.back_hint()}]: ", allow_esc_back=True
+        ).lower()
         if _is_back(raw):
             return
         if not raw:
@@ -194,8 +201,11 @@ def _edit_decision_model_interactive(cfg: dict) -> None:
             for idx, m in enumerate(shown, start=1):
                 mark = " (default)" if m == cur_model else ""
                 print(f"  [{idx}] {m}{mark}")
-            print("  [b] Back to providers")
-            m_raw = core.safe_input(f"Select model number, /filter, ID, or b=back [{cur_model}]: ")
+            print(f"  [{core.back_key()}] Back to providers")
+            m_raw = core.read_input(
+                f"Select model number, /filter, ID, or {core.back_hint()} [{cur_model}]: ",
+                allow_esc_back=True,
+            )
             if _is_back(m_raw):
                 break
             if not m_raw:
@@ -216,17 +226,32 @@ def _edit_decision_model_interactive(cfg: dict) -> None:
         env_hint = "/".join(spec["env_vars"])
         existing_key = core.resolve_decision_api_key(dm, chosen)
         key_status = "detected" if existing_key else "not set"
-        print(f"\nAPI key ({env_hint}) status: {key_status}  (enter `b` at any prompt to cancel)")
-        custom_env = core.safe_input(f"Custom env var name (Enter = {spec['env_vars'][0]}, b=back): ")
+        print(
+            f"\nAPI key ({env_hint}) status: {key_status}  "
+            f"(press {core.back_key()} at any prompt to cancel)"
+        )
+        custom_env = core.read_input(
+            f"Custom env var name (Enter = {spec['env_vars'][0]}, {core.back_hint()}): ",
+            allow_esc_back=True,
+        )
         if _is_back(custom_env):
             continue
-        inline_key = core.safe_input("Or paste API key directly (Enter = keep current, b=back): ")
+        inline_key = core.read_input(
+            f"Or paste API key directly (Enter = keep current, {core.back_hint()}): ",
+            allow_esc_back=True,
+        )
         if _is_back(inline_key):
             continue
-        endpoint = core.safe_input(f"Endpoint URL (Enter = {spec['endpoint']}, b=back): ")
+        endpoint = core.read_input(
+            f"Endpoint URL (Enter = {spec['endpoint']}, {core.back_hint()}): ", allow_esc_back=True
+        )
         if _is_back(endpoint):
             continue
-        fb = core.safe_input(f"Fallback mode if API fails (explore/quick/fix/implement, b=back) [{dm.get('fallback_mode', 'fix')}]: ")
+        fb = core.read_input(
+            f"Fallback mode if API fails (explore/quick/fix/implement, {core.back_hint()}) "
+            f"[{dm.get('fallback_mode', 'fix')}]: ",
+            allow_esc_back=True,
+        )
         if _is_back(fb):
             continue
 
@@ -253,10 +278,17 @@ def _edit_vault_interactive(cfg: dict) -> None:
     print("\n=== Vault & Activity Log ===")
     print(f"  Current vault_path:   {cur_vault} ({'ok' if os.path.isdir(cur_vault) else 'missing'})")
     print(f"  Current activity_log: {cur_log} ({'ok' if os.path.isfile(cur_log) else 'missing'})")
-    new_vault = input(f"Vault directory (Enter = keep {cfg.get('vault_path') or '<workspace_root>/vault'}, b=back): ").strip()
+    new_vault = core.read_input(
+        f"Vault directory (Enter = keep {cfg.get('vault_path') or '<workspace_root>/vault'}, "
+        f"{core.back_hint()}): ",
+        allow_esc_back=True,
+    ).strip()
     if _is_back(new_vault):
         return
-    new_log = input("Custom activity log path (Enter = <vault>/log.md, b=back): ").strip()
+    new_log = core.read_input(
+        f"Custom activity log path (Enter = <vault>/log.md, {core.back_hint()}): ",
+        allow_esc_back=True,
+    ).strip()
     if _is_back(new_log):
         return
     if new_vault:
@@ -265,7 +297,12 @@ def _edit_vault_interactive(cfg: dict) -> None:
         cfg["activity_log"] = new_log
     vault_path, activity_log = core.resolve_vault_paths(cfg)
     if not os.path.isdir(vault_path) or not os.path.isfile(activity_log):
-        ans = input(f"Initialize missing vault / log.md at {vault_path}? [Y/n, b=back]: ").strip().lower()
+        ans = core.read_input(
+            f"Initialize missing vault / log.md at {vault_path}? [Y/n, {core.back_hint()}]: ",
+            allow_esc_back=True,
+        ).strip().lower()
+        if _is_back(ans):
+            return
         if ans in ("", "y", "yes"):
             res = core.init_vault(vault_path, activity_log)
             print(f"  Initialized vault: {res['vault_path']} (log: {res['created_log']})")
@@ -277,10 +314,18 @@ def _edit_workspace_interactive(cfg: dict) -> None:
     print("\n=== Workspaces & Registry ===")
     print(f"  Current workspace_root: {cur_ws} ({'ok' if os.path.isdir(cur_ws) else 'missing'})")
     print(f"  Current registry_path:  {cur_reg} ({'ok' if cur_reg.is_file() else 'missing'})")
-    new_ws = input(f"Workspaces root directory (Enter = keep {cfg.get('workspace_root', '~/Workspaces')}, b=back): ").strip()
+    new_ws = core.read_input(
+        f"Workspaces root directory (Enter = keep {cfg.get('workspace_root', '~/Workspaces')}, "
+        f"{core.back_hint()}): ",
+        allow_esc_back=True,
+    ).strip()
     if _is_back(new_ws):
         return
-    new_reg = input("Custom registry YAML path (Enter = <workspace_root>/.agents/workspace-registry.yaml, b=back): ").strip()
+    new_reg = core.read_input(
+        "Custom registry YAML path "
+        f"(Enter = <workspace_root>/.agents/workspace-registry.yaml, {core.back_hint()}): ",
+        allow_esc_back=True,
+    ).strip()
     if _is_back(new_reg):
         return
     if new_ws:
@@ -336,19 +381,27 @@ def _edit_projects_interactive(cfg: dict) -> None:
         print("  [a] Add/register project path")
         print(f"  [s] Scan git repos under {ws_root}")
         print("  [d] Remove a registered project")
-        print("  [b/Enter] Back")
-        raw = input("Choice (a/s/d, or b/Enter to go back): ").strip().lower()
+        print(f"  [{core.back_key()}/Enter] Back")
+        raw = core.read_input(
+            f"Choice (a/s/d, or {core.back_key()}/Enter to go back): ", allow_esc_back=True
+        ).lower()
         if not raw or _is_back(raw):
             break
+        hint = core.back_hint()
         if raw == "a":
-            path = input("Project folder path (or b=back): ").strip()
+            path = core.read_input(f"Project folder path ({hint}): ", allow_esc_back=True).strip()
             if not path or _is_back(path):
                 continue
             default_name = Path(os.path.abspath(os.path.expanduser(path))).name
-            name = input(f"Project name [{default_name}] (or b=back): ").strip() or default_name
+            name = (
+                core.read_input(f"Project name [{default_name}] ({hint}): ", allow_esc_back=True).strip()
+                or default_name
+            )
             if _is_back(name):
                 continue
-            desc = input("Description (optional, b=back): ").strip()
+            desc = core.read_input(
+                f"Description (optional, {hint}): ", allow_esc_back=True
+            ).strip()
             if _is_back(desc):
                 continue
             try:
@@ -441,8 +494,10 @@ def cmd_config(args: argparse.Namespace, cfg: dict) -> int:
                 print("  [3] quick     (direct small tweak via coder, NO reviewer/tester)")
                 print("  [4] fix       (bugfix + reviewer check diff, NO full test loop)")
                 print("  [5] implement (full loop: sa + coder + reviewer + tester)")
-                print("  [b] Back")
-                sel = input(f"Select default mode [{cur_mode}, b=back]: ").strip().lower()
+                print(f"  [{core.back_key()}] Back")
+                sel = core.read_input(
+                    f"Select default mode [{cur_mode}, {core.back_hint()}]: ", allow_esc_back=True
+                ).lower()
                 if _is_back(sel) or not sel:
                     continue
                 if sel.isdigit() and 1 <= int(sel) <= len(core.PROJECT_MODES):
@@ -520,8 +575,8 @@ def build_orchestrator_brief(
         + (f" — {p['description']}" if p.get("description") else "")
         for p in projects
     ) or "- (no projects found in workspace registry)"
-    controller_var = "$HERDR_PANE_ID" if transport == "tui" else "$HC_TERMINAL_ID"
-    host_label = "Herdr TUI (herdr)" if transport == "tui" else "Herdr App (herdr-core)"
+    controller_var = {"tui": "$HERDR_PANE_ID", "rex": "$REX_BLOCK"}.get(transport, "$HC_TERMINAL_ID")
+    host_label = {"tui": "Herdr TUI (herdr)", "rex": "Rex (rex)"}.get(transport, "Herdr App (herdr-core)")
     if not vault_path or not activity_log:
         vault_path, activity_log = core.resolve_vault_paths(cfg)
     digest = core.collect_startup_digest(projects, vault_path, activity_log)
@@ -682,15 +737,19 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
         vault_path=vault_path,
         activity_log=activity_log,
     )
-    agent_argv, extra_env = core.build_agent_argv(
-        role="orchestrator",
-        runtime=orch_rt,
-        model=orch_model,
-        label="orchestrator",
-        cwd=cwd,
-        role_prompt=role_prompt,
-        initial_prompt=brief,
-    )
+    try:
+        agent_argv, extra_env = core.build_agent_argv(
+            role="orchestrator",
+            runtime=orch_rt,
+            model=orch_model,
+            label="orchestrator",
+            cwd=cwd,
+            role_prompt=role_prompt,
+            initial_prompt=brief,
+        )
+    except ValueError as exc:
+        print(f"ht: {exc}", file=sys.stderr)
+        return 2
     extra_env.update(
         {
             "HERDR_WORKSPACE_ROOT": ws_root,
@@ -732,6 +791,32 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
     if args.inline:
         os.chdir(cwd)
         return subprocess.run(full_argv).returncode
+
+    if transport == "rex":
+        try:
+            sess_id, win_id, block_id = core.rex_open_tab_or_session(
+                space, "orchestrator", cwd, full_argv, focus=True
+            )
+        except Exception as exc:
+            print(f"ht: cannot reach Rex ({exc}). Open Rex first.", file=sys.stderr)
+            return 1
+        core.record_tracked_space(sess_id, space, "control", transport="rex")
+        print(
+            json.dumps(
+                {
+                    "transport": "rex",
+                    "space": space,
+                    "session_id": sess_id,
+                    "window_id": win_id,
+                    "block_id": block_id,
+                    "orchestrator_runtime": orch_rt,
+                    "manager_runtime": mgr_rt,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     if transport == "tui":
         herdr = core.herdr_tui_bin()
@@ -1084,9 +1169,9 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command")
 
     p_start = sub.add_parser("start", help="Start Orchestrator in Herdr App or Herdr TUI (default)")
-    p_start.add_argument("--runtime", help="Orchestrator runtime (agy|pi|claude|opencode|codex)")
+    p_start.add_argument("--runtime", help="Orchestrator runtime (agy|pi|claude|opencode|codex|freehand)")
     p_start.add_argument("--model", help="Orchestrator model")
-    p_start.add_argument("--manager-runtime", help="Manager (PM) runtime (agy|pi|claude|opencode|codex|ask)")
+    p_start.add_argument("--manager-runtime", help="Manager (PM) runtime (agy|pi|claude|opencode|codex|freehand|ask)")
     p_start.add_argument("--manager-model", help="Manager (PM) model")
     p_start.add_argument("--space", help="Herdr control space / workspace label")
     p_start.add_argument("--cwd", help="Working directory for Orchestrator")
@@ -1094,17 +1179,17 @@ def main() -> int:
     p_start.add_argument("--registry", help="Path to workspace-registry.yaml")
     p_start.add_argument("--vault-path", default="", help="Vault root directory")
     p_start.add_argument("--activity-log", default="", help="OKF activity log path (default: <vault>/log.md)")
-    p_start.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    p_start.add_argument("--transport", choices=["auto", "app", "tui", "rex"], default="", help="UI transport: auto, app, tui, or rex")
     p_start.add_argument("--inline", action="store_true", help="Run Orchestrator inline inside current PTY (for Herdr plugin panes)")
     p_start.add_argument("-p", "--pick", action="store_true", help="Prompt interactively to pick runtimes")
     p_start.add_argument("--save", action="store_true", help="Save picked runtimes as defaults")
     p_start.add_argument("--dry-run", action="store_true", help="Print resolved launch JSON without opening Herdr")
 
     p_check = sub.add_parser("check", help="Check Herdr App, Herdr TUI, and agent CLIs")
-    p_check.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="Override resolved transport")
+    p_check.add_argument("--transport", choices=["auto", "app", "tui", "rex"], default="", help="Override resolved transport")
 
     p_stop = sub.add_parser("stop", help="Close all Agent Team panels/spaces/workspaces in Herdr")
-    p_stop.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    p_stop.add_argument("--transport", choices=["auto", "app", "tui", "rex"], default="", help="UI transport: auto, app, tui, or rex")
     p_stop.add_argument("--keep-orchestrator", action="store_true", help="Keep the Herdr Team / orchestrator space open")
     p_stop.add_argument("--force-clean-worktrees", action="store_true", help="Force-remove tracked Swarm worktrees even if dirty or unmerged")
     p_stop.add_argument("--dry-run", action="store_true", help="Print spaces that would close without closing them")

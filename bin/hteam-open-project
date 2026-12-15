@@ -28,7 +28,7 @@ def build_pm_brief(
     decide_bin = str(core.ROOT_DIR / "bin" / "hteam-decide")
     dm = cfg.get("decision_model") or {}
     dm_desc = f"{dm.get('provider', 'none')}" + (f"/{dm.get('model')}" if dm.get("model") else "")
-    controller_var = "$HERDR_PANE_ID" if transport == "tui" else "$HC_TERMINAL_ID"
+    controller_var = {"tui": "$HERDR_PANE_ID", "rex": "$REX_BLOCK"}.get(transport, "$HC_TERMINAL_ID")
     if not vault_path or not activity_log:
         vault_path, activity_log = core.resolve_vault_paths(cfg)
     vault_entries = core.describe_vault_layout(vault_path, max_entries=25)
@@ -60,7 +60,9 @@ def build_pm_brief(
     )
     initial_task_line = f"- Selected startup task: {initial_task.strip()}\n" if initial_task and initial_task.strip() else ""
     ack_cmd = (
-        f"herdr pane send-text {controller} \"[ACK] manager ready for {project['slug']}\" && herdr pane send-keys {controller} enter"
+        core.rex_send_message_cmd(controller, f"[ACK] manager ready for {project['slug']}")
+        if transport == "rex"
+        else f"herdr pane send-text {controller} \"[ACK] manager ready for {project['slug']}\" && herdr pane send-keys {controller} enter"
         if transport == "tui"
         else f"hc send {controller} \"[ACK] manager ready for {project['slug']}\""
     )
@@ -122,10 +124,10 @@ def main() -> int:
     parser.add_argument("--list", action="store_true", help="List registered projects")
     parser.add_argument(
         "--controller",
-        default=os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID", ""),
+        default=os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID") or os.environ.get("REX_BLOCK", ""),
         help="Orchestrator controller terminal/pane id",
     )
-    parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    parser.add_argument("--transport", choices=["auto", "app", "tui", "rex"], default="", help="UI transport: auto, app, tui, or rex")
     parser.add_argument("--runtime", default=os.environ.get("HERDR_MANAGER_RUNTIME", ""), help="Manager runtime override")
     parser.add_argument("--model", default=os.environ.get("HERDR_MANAGER_MODEL", ""), help="Manager model override")
     parser.add_argument("--mode", default="", help="Project workflow mode (explore|quick|fix|implement|auto)")
@@ -180,15 +182,19 @@ def main() -> int:
         initial_task=args.initial_task,
     )
     label = f"pm-{project['slug']}"
-    agent_argv, extra_env = core.build_agent_argv(
-        role="pm",
-        runtime=pm_rt,
-        model=pm_model,
-        label=label,
-        cwd=project["path"],
-        role_prompt=role_prompt,
-        initial_prompt=brief,
-    )
+    try:
+        agent_argv, extra_env = core.build_agent_argv(
+            role="pm",
+            runtime=pm_rt,
+            model=pm_model,
+            label=label,
+            cwd=project["path"],
+            role_prompt=role_prompt,
+            initial_prompt=brief,
+        )
+    except ValueError as exc:
+        print(f"hteam-open-project: {exc}", file=sys.stderr)
+        return 2
     extra_env.update(
         {
             "HT_CONFIG": str(core.resolve_config_path()),
@@ -220,6 +226,31 @@ def main() -> int:
                     "runtime": pm_rt,
                     "model": pm_model,
                     "argv": full_argv,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if transport == "rex":
+        sess_id, win_id, block_id = core.rex_open_tab_or_session(
+            space_name, tab_name, project["path"], full_argv, focus=True
+        )
+        core.record_tracked_space(sess_id, space_name, "project", transport="rex")
+        print(
+            json.dumps(
+                {
+                    "transport": "rex",
+                    "space": space_name,
+                    "session_id": sess_id,
+                    "window_id": win_id,
+                    "tab": tab_name,
+                    "block_id": block_id,
+                    "terminal": block_id,
+                    "mode": active_mode,
+                    "runtime": pm_rt,
+                    "model": pm_model,
                 },
                 indent=2,
                 ensure_ascii=False,

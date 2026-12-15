@@ -30,12 +30,12 @@ def main() -> int:
     parser.add_argument("--cwd", required=True, help="Working directory")
     parser.add_argument(
         "--controller",
-        default=os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID", ""),
+        default=os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID") or os.environ.get("REX_BLOCK", ""),
         help="Controller terminal/pane id",
     )
-    parser.add_argument("--transport", choices=["auto", "app", "tui"], default="", help="UI transport: auto, app, or tui")
+    parser.add_argument("--transport", choices=["auto", "app", "tui", "rex"], default="", help="UI transport: auto, app, tui, or rex")
     parser.add_argument("--mode", default="", help="Project mode: explore, quick, fix, implement, or auto")
-    parser.add_argument("--runtime", default="", help="Runtime override (agy|pi|claude|opencode|codex)")
+    parser.add_argument("--runtime", default="", help="Runtime override (agy|pi|claude|opencode|codex|freehand)")
     parser.add_argument("--model", default="", help="Model override")
     parser.add_argument("--instance", default="", help="Instance suffix for Swarm workers (e.g. auth, issue-12)")
     parser.add_argument("--work-branch", default="", help="Feature branch to create/checkout for writers")
@@ -144,11 +144,13 @@ def main() -> int:
     role_prompt = core.load_role_prompt(args.role)
     controller = args.controller or "none"
     report_cmd = (
-        f"herdr pane send-text {controller} \"<message>\" && herdr pane send-keys {controller} enter"
+        core.rex_send_message_cmd(controller)
+        if transport == "rex"
+        else f"herdr pane send-text {controller} \"<message>\" && herdr pane send-keys {controller} enter"
         if transport == "tui"
         else f"hc send {controller} \"<message>\""
     )
-    runtime_kind = "Herdr TUI child pane" if transport == "tui" else "Herdr Core child terminal"
+    runtime_kind = {"tui": "Herdr TUI child pane", "rex": "Rex child block"}.get(transport, "Herdr Core child terminal")
     vault_lines = ""
     if knowledge_source == "vault":
         if resolved_read_scope:
@@ -223,6 +225,38 @@ def main() -> int:
                     "model": model,
                     "controller": controller,
                     "argv": full_argv,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if transport == "rex":
+        block_id = core.rex_split_and_run(
+            effective_cwd,
+            full_argv,
+            direction="right",
+            target_block=controller if controller != "none" else "",
+            label=label,
+            focus=False,
+        )
+        print(
+            json.dumps(
+                {
+                    "transport": "rex",
+                    "role": args.role,
+                    "instance": safe_inst,
+                    "label": label,
+                    "mode": mode,
+                    "cwd": effective_cwd,
+                    "work_branch": work_branch,
+                    "worktree": bool(args.worktree),
+                    "runtime": rt,
+                    "model": model,
+                    "block_id": block_id,
+                    "terminal": block_id,
+                    "parent": controller,
                 },
                 indent=2,
                 ensure_ascii=False,

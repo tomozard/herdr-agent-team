@@ -11,6 +11,8 @@ if [ "$rc" -eq 0 ] && [ "${HTEAM_KEEP_PANEL_ON_EXIT:-0}" != "1" ]; then
     nohup "$BIN_DIR/hteam-shutdown" --transport app --close-terminal "$HC_TERMINAL_ID" >/dev/null 2>&1 </dev/null &
   elif [ -n "${HERDR_PANE_ID:-}" ]; then
     nohup "$BIN_DIR/hteam-shutdown" --transport tui --close-pane "$HERDR_PANE_ID" >/dev/null 2>&1 </dev/null &
+  elif [ -n "${REX_BLOCK:-}" ]; then
+    nohup "$BIN_DIR/hteam-shutdown" --transport rex --close-pane "$REX_BLOCK" >/dev/null 2>&1 </dev/null &
   fi
 fi
 

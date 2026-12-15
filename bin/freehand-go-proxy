@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Local OpenAI-compatible proxy for OpenCode Go.
+
+OpenCode Go requires a stable ``x-opencode-session`` header on every request.
+Freehand does not support custom request headers, so this proxy forwards
+Freehand's requests to Go and adds the header.
+
+It listens on 127.0.0.1 only and accepts requests under a random token path
+(``http://127.0.0.1:<port>/<token>/v1``), so other local processes cannot use it
+by accident. The API key is not stored here: the Authorization header Freehand
+sends is forwarded unchanged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import sys
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+UPSTREAM_HOST = "opencode.ai"
+UPSTREAM_PREFIX = "/inference/go"
+
+HOP_HEADERS = {
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+}
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "freehand-go-proxy/1.0"
+    token = ""
+    session_id = ""
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        if getattr(self.server, "verbose", False):
+            sys.stderr.write("freehand-go-proxy: " + (fmt % args) + "\n")
+
+    # -- routing -----------------------------------------------------------------
+
+    def _authorized(self) -> bool:
+        path = urlsplit(self.path).path
+        return path == f"/{self.token}" or path.startswith(f"/{self.token}/")
+
+    def _upstream_path(self) -> str:
+        rest = urlsplit(self.path).path[len(f"/{self.token}") :]
+        if not rest.startswith("/"):
+            rest = "/" + rest
+        return UPSTREAM_PREFIX + rest
+
+    def _session_for(self, body: bytes | None) -> str:
+        """A stable id per conversation: hash of its first message.
+
+        The model can edit its own transcript later, but the first message
+        normally stays, so every turn of one conversation maps to one id.
+        """
+        if not getattr(self.server, "derive_session", False):
+            return self.session_id
+        seed = ""
+        try:
+            data = json.loads(body or b"{}")
+            items = data.get("messages") or data.get("input") or []
+            if items:
+                seed = json.dumps(items[0], sort_keys=True)[:4000]
+        except Exception:
+            pass
+        return "fh-" + hashlib.sha256(seed.encode()).hexdigest()[:24]
+
+    # -- forwarding --------------------------------------------------------------
+
+    def _simple(self, status: int, body: bytes) -> None:
+        self.send_response_only(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle(self) -> None:
+        if not self._authorized():
+            self._simple(403, b"forbidden: missing or wrong proxy token\n")
+            return
+
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS}
+        headers["x-opencode-session"] = self._session_for(body)
+        headers["Host"] = UPSTREAM_HOST
+
+        conn = http.client.HTTPSConnection(UPSTREAM_HOST, timeout=600)
+        try:
+            conn.request(self.command, self._upstream_path(), body=body, headers=headers)
+            resp = conn.getresponse()
+        except OSError as exc:
+            conn.close()
+            self._simple(502, f"proxy upstream error: {exc}\n".encode())
+            return
+
+        self.send_response_only(resp.status, resp.reason)
+        for key, value in resp.getheaders():
+            if key.lower() not in HOP_HEADERS:
+                self.send_header(key, value)
+
+        content_type = (resp.getheader("Content-Type") or "").lower()
+        chunked_upstream = (resp.getheader("Transfer-Encoding") or "").lower() == "chunked"
+        if chunked_upstream or content_type.startswith("text/event-stream"):
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            while True:
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        else:
+            data = resp.read()
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        conn.close()
+
+    do_GET = _handle
+    do_POST = _handle
+    do_DELETE = _handle
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="freehand-go-proxy")
+    parser.add_argument("--port", type=int, default=0, help="listen port (0 picks a free one)")
+    parser.add_argument("--token", default="", help="URL path token (random by default)")
+    parser.add_argument("--session-id", default="", help="fixed x-opencode-session value")
+    parser.add_argument(
+        "--derive-session",
+        action="store_true",
+        help="derive the session id per conversation from its first message (for a shared proxy)",
+    )
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    ProxyHandler.token = args.token or uuid.uuid4().hex
+    ProxyHandler.session_id = args.session_id or f"fh-{uuid.uuid4().hex[:24]}"
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), ProxyHandler)
+    server.verbose = args.verbose
+    server.derive_session = args.derive_session
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

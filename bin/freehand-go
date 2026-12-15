@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Run Freehand against OpenCode Go through a local header-injecting proxy.
+#
+#   freehand-go [freehand args...]
+#
+# Environment:
+#   FREEHAND_GO_MODEL    model id (default: deepseek-v4-pro)
+#   FREEHAND_GO_SESSION  stable x-opencode-session value (default: random)
+#   FREEHAND_BIN         freehand executable (default: freehand from PATH)
+#
+# The API key is looked up by Freehand from OPENCODE_API_KEY (environment or
+# ~/.freehand/auth.json, saved with `freehand login --key-env OPENCODE_API_KEY`).
+set -euo pipefail
+
+SELF=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")
+DIR=$(dirname "$SELF")
+PROXY="$DIR/freehand-go-proxy"
+FREEHAND_BIN=${FREEHAND_BIN:-$(command -v freehand || true)}
+
+if [ -z "$FREEHAND_BIN" ]; then
+  echo "freehand-go: freehand not found in PATH" >&2
+  exit 127
+fi
+if [ ! -f "$PROXY" ]; then
+  echo "freehand-go: proxy not found: $PROXY" >&2
+  exit 127
+fi
+
+MODEL=${FREEHAND_GO_MODEL:-deepseek-v4-pro}
+TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+SESSION_ID=${FREEHAND_GO_SESSION:-fh-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:24])')}
+
+python3 "$PROXY" --port "$PORT" --token "$TOKEN" --session-id "$SESSION_ID" &
+PROXY_PID=$!
+cleanup() {
+  kill "$PROXY_PID" 2>/dev/null || true
+  wait "$PROXY_PID" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+python3 - "$PORT" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(200):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+            raise SystemExit(0)
+    except OSError:
+        time.sleep(0.05)
+raise SystemExit(f"freehand-go: proxy did not start on port {port}")
+PY
+
+"$FREEHAND_BIN" \
+  --provider openai-chat \
+  --api-base "http://127.0.0.1:$PORT/$TOKEN/v1" \
+  --api-key-env OPENCODE_API_KEY \
+  --model "$MODEL" \
+  "$@"

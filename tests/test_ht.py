@@ -45,7 +45,7 @@ class TestHt(unittest.TestCase):
         self.tmp.cleanup()
 
     def _make_stubs(self) -> None:
-        for cli in ("agy", "pi", "claude", "opencode", "codex", "git", "gh", "glab"):
+        for cli in ("agy", "pi", "claude", "opencode", "codex", "freehand", "freehand-go", "git", "gh", "glab"):
             p = self.stub_bin / cli
             p.write_text(
                 f"#!/usr/bin/env bash\nprintf '%s %s\\n' '{cli}' \"$*\" >> {self.call_log}\n",
@@ -164,20 +164,51 @@ esac
         rt, model = core.resolve_role_selection("pm", loaded, "", "")
         self.assertEqual((rt, model), ("claude", "sonnet"))
 
-    def test_build_agent_argv_all_five_runtimes(self) -> None:
-        for rt in ("agy", "pi", "claude", "opencode", "codex"):
+    def test_build_agent_argv_all_runtimes(self) -> None:
+        for rt in core.SUPPORTED_RUNTIMES:
             argv, extra = core.build_agent_argv(
-                role="pm",
+                role="coder",
                 runtime=rt,
                 model="test-model",
-                label="pm-demo",
+                label="coder-demo",
                 cwd=str(self.project_dir),
-                role_prompt="PM PROMPT",
+                role_prompt="CODER PROMPT",
                 initial_prompt="HELLO",
             )
             self.assertTrue(argv, f"empty argv for {rt}")
             if rt == "opencode":
                 self.assertIn("OPENCODE_CONFIG_CONTENT", extra)
+            if rt == "freehand":
+                self.assertEqual(extra.get("FREEHAND_GO_MODEL"), "test-model")
+                self.assertEqual(extra.get("FREEHAND_GO_SESSION"), "fh-coder-demo")
+                self.assertEqual(argv[1:3], ["-p", "CODER PROMPT\n\nHELLO"])
+
+    def test_freehand_long_lived_roles_use_resident(self) -> None:
+        for role in ("orchestrator", "pm"):
+            argv, extra = core.build_agent_argv(
+                role=role,
+                runtime="freehand",
+                model="opencode-go/deepseek-v4-pro",
+                label=role,
+                cwd=str(self.project_dir),
+                role_prompt="ROLE PROMPT",
+                initial_prompt="BRIEF",
+            )
+            self.assertIn("--first", argv)
+            self.assertEqual(argv[argv.index("--first") + 1], "ROLE PROMPT\n\nBRIEF")
+            self.assertEqual(argv[argv.index("--model") + 1], "deepseek-v4-pro")
+            self.assertNotIn("FREEHAND_GO_MODEL", extra)
+
+    def test_freehand_runtime_strips_provider_prefix(self) -> None:
+        _, extra = core.build_agent_argv(
+            role="coder",
+            runtime="freehand",
+            model="opencode-go/deepseek-v4-pro",
+            label="coder-demo",
+            cwd=str(self.project_dir),
+            role_prompt="CODER PROMPT",
+        )
+        self.assertEqual(extra.get("FREEHAND_GO_MODEL"), "deepseek-v4-pro")
 
     def test_end_to_end_stubbed_app_flow_fast_mode(self) -> None:
         env = self._env()
@@ -1208,7 +1239,7 @@ esac
         self.assertTrue((ROOT / "LICENSE").is_file())
         cfg = core.load_config(self.cfg_path)
         # Simulate another person's machine that ONLY has `claude` installed (no `pi`, no `agy`).
-        fake_probes = {"agy": None, "pi": None, "claude": "/usr/local/bin/claude", "opencode": None, "codex": None}
+        fake_probes = {"agy": None, "pi": None, "claude": "/usr/local/bin/claude", "opencode": None, "codex": None, "freehand": None}
         with (
             mock.patch.object(core, "probe_runtimes", return_value=fake_probes),
             mock.patch.object(core, "find_executable", side_effect=lambda name, *a, **kw: fake_probes.get(name)),
